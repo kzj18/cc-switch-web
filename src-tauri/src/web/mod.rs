@@ -3,6 +3,7 @@ mod embedded;
 mod events;
 mod rpc;
 mod server;
+mod toolbox_compat;
 
 use std::path::PathBuf;
 use std::sync::Arc;

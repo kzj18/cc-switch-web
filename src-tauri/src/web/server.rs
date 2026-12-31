@@ -27,8 +27,8 @@ const SESSION_COOKIE: &str = "ccsw_session";
 const SESSION_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone)]
-struct HttpState {
-    ctx: Arc<WebCtx>,
+pub(crate) struct HttpState {
+    pub(crate) ctx: Arc<WebCtx>,
     options: Arc<WebOptions>,
     csp: Option<String>,
 }
@@ -55,7 +55,34 @@ pub async fn serve(ctx: Arc<WebCtx>, options: WebOptions) -> Result<(), String> 
         options: Arc::new(options),
         csp,
     });
+    let app = build_app(state.clone(), fallback_dist_dir);
 
+    let host = state.options.host.clone();
+    let port = state.options.port;
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .map_err(|e| format!("监听 {host}:{port} 失败: {e}"))?;
+    let bound = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| format!("{host}:{port}"));
+    println!("[cc-switch-web] 已启动: http://{bound}");
+    println!(
+        "[cc-switch-web] 静态资源: {}",
+        state.options.dist_dir.display()
+    );
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 构建完整的 Web 应用路由（`/api` 下含 public、cookie 会话保护路由与 Toolbox 兼容层；
+/// 外层统一套 `security_headers`；其余路径回落到内嵌前端静态资源）。
+fn build_app(state: Arc<HttpState>, fallback_dist_dir: std::path::PathBuf) -> Router {
     let protected = Router::new()
         .route("/auth/me", get(me))
         .route("/auth/logout", post(logout))
@@ -84,10 +111,13 @@ pub async fn serve(ctx: Arc<WebCtx>, options: WebOptions) -> Result<(), String> 
 
     let api = public
         .merge(protected)
+        // Toolbox 兼容层（Basic Auth / CSRF / 老 REST 契约）：自带鉴权中间件，
+        // 不经过 cookie 会话的 require_auth。仍受外层 security_headers 保护。
+        .merge(crate::web::toolbox_compat::router(state.clone()))
         .fallback(api_not_found)
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
 
-    let app = Router::new()
+    Router::new()
         .nest("/api", api)
         .fallback_service(axum::routing::any(move |request: axum::extract::Request| {
             let dist_dir = fallback_dist_dir.clone();
@@ -97,29 +127,30 @@ pub async fn serve(ctx: Arc<WebCtx>, options: WebOptions) -> Result<(), String> 
             state.clone(),
             security_headers,
         ))
-        .with_state(state.clone());
+        .with_state(state)
+}
 
-    let host = state.options.host.clone();
-    let port = state.options.port;
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
-        .await
-        .map_err(|e| format!("监听 {host}:{port} 失败: {e}"))?;
-    let bound = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("{host}:{port}"));
-    println!("[cc-switch-web] 已启动: http://{bound}");
-    println!(
-        "[cc-switch-web] 静态资源: {}",
-        state.options.dist_dir.display()
-    );
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::path::PathBuf;
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    /// 契约测试用：按生产 `build_app` 组装完整路由（含 security_headers 与 Toolbox 兼容层），
+    /// 不监听端口；测试用 tower `oneshot` 注入 `ConnectInfo`。
+    pub(crate) fn test_app(ctx: Arc<WebCtx>) -> Router {
+        let state = Arc::new(HttpState {
+            ctx,
+            options: Arc::new(WebOptions {
+                host: "127.0.0.1".into(),
+                port: 0,
+                dist_dir: PathBuf::from("dist-web"),
+                allowed_origins: Vec::new(),
+                cookie_secure: CookieSecure::Auto,
+            }),
+            csp: None,
+        });
+        build_app(state, PathBuf::from("dist-web"))
+    }
 }
 
 async fn security_headers(
@@ -710,9 +741,49 @@ async fn rpc_handler(
     }
 }
 
+/// 同步读取 Step Code 状态，字段与 `commands::stepcode::StepCodeCurrentState` 对齐：
+/// `defaultModel` 仅在 `Some` 时出现（对应 `skip_serializing_if = "Option::is_none"`），
+/// `defaultProviderId` 始终出现（`None` 时为 `null`）。
+fn stepcode_current_state_payload() -> Result<Value, String> {
+    let providers = crate::stepcode_config::get_providers().map_err(|e| e.to_string())?;
+    let reserved_default_model_ids: std::collections::BTreeSet<String> = providers
+        .values()
+        .flat_map(|config| crate::stepcode_config::model_ids(config))
+        .filter(|id| crate::stepcode_config::is_builtin_model(id))
+        .map(str::to_owned)
+        .collect();
+    let (default_provider_id, default_model) =
+        match crate::stepcode_config::read_stepcode_native_defaults() {
+            Ok(defaults) => (defaults.default_provider, defaults.default_model),
+            Err(error) => {
+                let sanitized = error.to_string().replace(['\r', '\n'], " ");
+                log::warn!("Failed to read Step Code default provider: {sanitized}");
+                (None, None)
+            }
+        };
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "enabledProviderIds".into(),
+        json!(providers.into_keys().collect::<Vec<_>>()),
+    );
+    payload.insert("defaultProviderId".into(), json!(default_provider_id));
+    if let Some(model) = default_model {
+        payload.insert("defaultModel".into(), json!(model));
+    }
+    payload.insert(
+        "nativeAuthProviderIds".into(),
+        json!(crate::stepcode_config::native_auth_provider_ids()),
+    );
+    payload.insert(
+        "reservedDefaultModelIds".into(),
+        json!(reserved_default_model_ids),
+    );
+    Ok(Value::Object(payload))
+}
+
 /// 桌面命令 `get_stepcode_current_state` 的 Web 端等价实现。
 /// 与 `commands::stepcode::current_state` 保持相同字段（camelCase）与读取次序：
-/// 先持有 stepcode 的切换锁，再读取供应商/原生默认值/内置模型保留集合。
+/// 先持有 stepcode 的切换锁，再把同步文件 I/O 放进 `spawn_blocking`。
 async fn stepcode_current_state(state: &HttpState) -> Response {
     let _guard = state
         .ctx
@@ -720,34 +791,14 @@ async fn stepcode_current_state(state: &HttpState) -> Response {
         .proxy_service
         .lock_switch_for_app("stepcode")
         .await;
-    let result: Result<Value, String> = (|| {
-        let providers = crate::stepcode_config::get_providers().map_err(|e| e.to_string())?;
-        let reserved_default_model_ids: std::collections::BTreeSet<String> = providers
-            .values()
-            .flat_map(|config| crate::stepcode_config::model_ids(config))
-            .filter(|id| crate::stepcode_config::is_builtin_model(id))
-            .map(str::to_owned)
-            .collect();
-        let (default_provider_id, default_model) =
-            match crate::stepcode_config::read_stepcode_native_defaults() {
-                Ok(defaults) => (defaults.default_provider, defaults.default_model),
-                Err(error) => {
-                    let sanitized = error.to_string().replace(['\r', '\n'], " ");
-                    log::warn!("Failed to read Step Code default provider: {sanitized}");
-                    (None, None)
-                }
-            };
-        Ok(json!({
-            "enabledProviderIds": providers.into_keys().collect::<Vec<_>>(),
-            "defaultProviderId": default_provider_id,
-            "defaultModel": default_model,
-            "nativeAuthProviderIds": crate::stepcode_config::native_auth_provider_ids(),
-            "reservedDefaultModelIds": reserved_default_model_ids,
-        }))
-    })();
-    match result {
-        Ok(value) => Json(value).into_response(),
-        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", message),
+    match tokio::task::spawn_blocking(stepcode_current_state_payload).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(message)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", message),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            error.to_string(),
+        ),
     }
 }
 
@@ -1226,6 +1277,85 @@ mod update_check_tests {
         assert_eq!(
             release.release_url,
             "https://gitee.com/x/releases/tag/web-v4.0.65"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stepcode_state_tests {
+    use super::*;
+    use crate::stepcode_config::test_support::TestAgentDir;
+    use crate::test_support::EnvVars;
+    use serial_test::serial;
+
+    struct Fixture {
+        _agent: TestAgentDir,
+        _env: EnvVars,
+        root: std::path::PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let agent = TestAgentDir::new();
+        let env = EnvVars::new()
+            .remove("STEPCODE_AUTH_PATH")
+            .remove("STEPCODE_CONFIG_DIR")
+            .remove("STEP_CODING_AGENT_DIR");
+        let root = crate::stepcode_config::get_stepcode_config_root().unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"custom":{"models":[{"id":"step-5"}]}}}"#,
+        )
+        .unwrap();
+        Fixture {
+            _agent: agent,
+            _env: env,
+            root,
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn stepcode_state_omits_default_model_key_when_native_defaults_missing() {
+        let f = fixture();
+        let payload = stepcode_current_state_payload().expect("payload");
+        assert_eq!(payload["enabledProviderIds"], json!(["custom"]));
+        assert_eq!(payload["defaultProviderId"], Value::Null);
+        assert!(
+            payload.get("defaultModel").is_none(),
+            "defaultModel must be omitted when None: {payload}"
+        );
+        assert!(payload["nativeAuthProviderIds"].is_array());
+        assert!(payload["reservedDefaultModelIds"].is_array());
+        assert!(!f.root.join("config.toml").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn stepcode_state_includes_default_model_key_when_configured() {
+        let f = fixture();
+        std::fs::write(
+            f.root.join("config.toml"),
+            "defaultProvider = \"custom\"\ndefaultModel = \"step-5\"\n",
+        )
+        .unwrap();
+        let payload = stepcode_current_state_payload().expect("payload");
+        assert_eq!(payload["defaultProviderId"], json!("custom"));
+        assert_eq!(payload["defaultModel"], json!("step-5"));
+    }
+
+    #[test]
+    #[serial]
+    fn stepcode_state_degrades_without_default_model_when_config_toml_is_corrupt() {
+        let f = fixture();
+        std::fs::write(f.root.join("config.toml"), "defaultProvider = [\n").unwrap();
+        let payload = stepcode_current_state_payload()
+            .expect("corrupt config must degrade, not fail");
+        assert_eq!(payload["enabledProviderIds"], json!(["custom"]));
+        assert_eq!(payload["defaultProviderId"], Value::Null);
+        assert!(
+            payload.get("defaultModel").is_none(),
+            "defaultModel must be omitted when config.toml is corrupt: {payload}"
         );
     }
 }
