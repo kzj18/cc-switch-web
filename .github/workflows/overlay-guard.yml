@@ -16,7 +16,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Fetch base/web
-        run: git fetch --no-tags origin +refs/heads/base/web:refs/remotes/origin/base/web
-      - name: Check overlay allowlist
-        run: bash scripts/overlay-guard.sh origin/base/web
+      - name: Fetch guard/main and base/web
+        run: |
+          git fetch --no-tags origin \
+            +refs/heads/guard/main:refs/remotes/origin/guard/main \
+            +refs/heads/base/web:refs/remotes/origin/base/web
+      - name: Load trusted guard script from guard/main
+        run: git show 'origin/guard/main:scripts/overlay-guard.sh' > "$RUNNER_TEMP/overlay-guard.sh"
+      - name: Guard self-test
+        run: bash "$RUNNER_TEMP/overlay-guard.sh" --self-test
+      - name: Check overlay allowlist (trusted allowlist from guard/main)
+        run: bash "$RUNNER_TEMP/overlay-guard.sh" --base origin/base/web --allowlist-ref origin/guard/main
