@@ -70,7 +70,9 @@ CI（`.github/workflows/`，所有 Action 固定到 commit SHA 并以注释标�
 - `web-check.yml`：
   - `linux-web-check`：`scripts/vendor-sync.sh --self-test`、`pnpm build:web`、`pnpm typecheck`、
     `web-parity.mjs --self-test`、`web-parity.mjs --strict`、`cargo check --locked --features web --tests`、
-    `cargo test --locked --features web --test integration`；
+    `cargo test --locked --features web --test integration`、
+    `cargo test --locked --features web --lib toolbox_compat`（黑盒 HTTP 契约测试）、
+    `cargo test --locked --features web --lib stepcode_state_tests`；
   - `linux-release-build`（push `v5/main` / `workflow_dispatch`，PR 跳过）：`cargo build --locked --release --features web`，
     再在没有 `dist-web/` 的目录以 `CC_SWITCH_WEB_HOME=<tmp>` 启动 release 二进制做冒烟（`/api/health` 返回 ok、
     `/` 由 `rust-embed` 内嵌产物返回 `index.html`），最后输出二进制 SHA-256。
@@ -158,14 +160,36 @@ dowdsa 基线的构建/运行与旧 v4.x 不同，Toolbox 侧需同步改造：
    需为 cc-switch-web 增加兼容 `CC_SWITCH_WEB_*` 的独立启动模式/参数，不影响其他 PM2 服务。
 4. `submodules/tools/cc-switch-web` gitlink 与 `.gitmodules`：URL 不变（仍为 `kzj18/cc-switch-web`），只更新 gitlink。
 
-Stage 1 兼容层边界（`toolbox_compat` 设计约束）：
+Stage 1 兼容层（`src-tauri/src/web/toolbox_compat/`，2027-01-01 已实现并挂载到 `server.rs` 的 `/api`）：
 
-- 保留 `security_headers` 响应头；严禁暴露无鉴权写接口；非 loopback 来源默认拒绝或严格校验白名单。
-- 上游两处既有行为要在文档/补丁里标边界：`server.rs` 的 `client_ip()` 直接信任 `x-forwarded-for` 首项做
+- 结构：`mod.rs`（路由）、`auth.rs`（鉴权中间件）、`handlers.rs`（REST 处理器）、`tests.rs`
+  （黑盒 HTTP 契约测试，随 `--lib toolbox_compat` 运行）。`server.rs` 抽出 `build_app` 供生产与测试共用。
+- 鉴权：所有兼容层路由（含 GET）需 `Authorization: Basic`，密码为 service token
+  （`CC_SWITCH_WEB_SERVICE_TOKEN` 优先，否则 `<config_dir>/web/service-token`；都缺失时 401 失败关闭）；
+  写请求另需 `X-CSRF-Token`（`GET /api/system/csrf-token` 返回，SHA-256 由 token 派生，轮换 token 即轮换 CSRF）。
+  仅接受回环 peer，非回环默认 403（除非 `CC_SWITCH_WEB_COMPAT_ALLOW_REMOTE=1` 且仍要求 token+CSRF）。
+  `security_headers` 外层中间件继续覆盖兼容层响应。
+- 路由：`GET /capabilities`（`appFeatures.opencode.configVersions=[1,2]`、`mcpAppOverrideVersion=1`）、
+  `GET /system/csrf-token`、`GET /providers/:app`、`POST /providers/:app`（按 ID upsert 单行，
+  不切当前/不写 live/不触发 `sync_all_enabled`，直接落库保证读回与请求一致）、
+  `GET /providers/:app/{current,live-settings}`、`GET/PUT /providers/opencode/default-model`、
+  `POST /providers/sync-current`（`ProviderService::sync_current_to_live`：providers + 统一 MCP 重投影 + skills）、
+  `POST /v2/opencode/providers`、`GET /mcp/servers`（旧形状，读可读行）、`PUT /mcp/servers/:id`、
+  `POST /mcp/servers/:id/apps/:app`、`PUT /v2/opencode/mcp/servers/:id`、
+  `POST /v2/opencode/mcp/servers/:id/enabled`、`GET /v1/mcp/app-overrides`、
+  `PUT /v1/mcp/servers/:id/app-overrides/:app`（`expected_server`/`expected_enabled`/`expected_override`/`patch`，
+  乐观锁冲突 409）。错误形状 `{"error":{"code","message"}}`；Conflict→409、校验/输入→400、其余→500（隐藏内部细节）。
+- MCP per-client override：存储在 settings 表 `mcp_app_overrides_v1`（JSON），删服务器时同事务清理；
+  在 `McpService` 的 upsert / toggle / sync_all_enabled / sync_enabled_for_app（`project_servers_to_app`）路径统一叠加补丁；
+  OpenCode 走 `opencode_config::sync_mcp_server_to_opencode_with_fields`（v2 原生 `disabled` 语义、保留主机 OAuth/timeout/cwd，
+  移除 override 时清理旧补丁字段）；`mcp/opencode.rs` 的转换委托到 `opencode_config::convert_unified_mcp_to_opencode`，
+  透传 `oauth/timeout/cwd/codemode/protocol`。
+- 上游两处既有行为边界（未改动，保持记录）：`server.rs` 的 `client_ip()` 直接信任 `x-forwarded-for` 首项做
   登录限流（非受信反代直连可伪造绕过）；`/api/update/check` 未鉴权且会外联 `dowdsa/cc-switch-web`（GitHub）
   与 `lian-haoxiong/cc-switch-web`（Gitee）。
-- 白名单里较宽的上游 hook 文件（`app_config.rs`、`database/dao/mcp.rs`、`mcp/{conversion,opencode,sync}.rs`、
-  `opencode_config.rs`、`services/mcp.rs`）只做最小修改并按主题拆提交。
+- `get_stepcode_current_state` 在 `server.rs` 以特殊处理实现：`stepcode_current_state_payload()` 与桌面
+  `StepCodeCurrentState` 对齐（`defaultModel` 仅 `Some` 时出现、`defaultProviderId` 始终出现；`config.toml`
+  损坏时降级），同步文件 I/O 放进 `spawn_blocking`，单测 `stepcode_state_tests` 覆盖缺失/存在/损坏三种情况。
 
 ## 5. 数据迁移与回滚
 

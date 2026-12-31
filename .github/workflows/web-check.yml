@@ -66,6 +66,12 @@ jobs:
       - name: Cargo test (integration suite, web feature)
         run: cargo test --locked --features web --test integration --manifest-path src-tauri/Cargo.toml -- --test-threads=2
 
+      - name: Cargo test (Toolbox compat HTTP contract tests)
+        run: cargo test --locked --features web --lib toolbox_compat --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+
+      - name: Cargo test (stepcode state unit tests)
+        run: cargo test --locked --features web --lib stepcode_state_tests --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+
   linux-release-build:
     name: Linux release build and embedded smoke
     if: github.event_name != 'pull_request'
