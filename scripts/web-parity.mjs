@@ -195,10 +195,14 @@ function classifyCommandArg(rawArg) {
 }
 
 function tryParseInvoke(text, wordStart, wordEnd, line) {
-  const before = text.slice(Math.max(0, wordStart - 100), wordStart);
-  if (/\b(?:import|export)\b[^;\n]*$/.test(before)) return null;
-  if (/\bfunction\s+$/.test(before)) return null;
-  if (/\b(?:const|let|var)\s+$/.test(before)) return null;
+  // 只跳过真正的声明位置：import 语句、export { ... } 列表、函数/变量定义名。
+  // 不跳过 `export const run = () => invoke("x")` 或 `export function run() { return invoke("x"); }` 里的调用。
+  const lineStart = text.lastIndexOf("\n", wordStart - 1) + 1;
+  const linePrefix = text.slice(lineStart, wordStart);
+  if (/^\s*import\b/.test(linePrefix)) return null;
+  if (/^\s*export\s*\{[^}]*$/.test(linePrefix)) return null;
+  if (/\bfunction\s+$/.test(linePrefix)) return null;
+  if (/\b(?:const|let|var)\s+$/.test(linePrefix)) return null;
 
   const n = text.length;
   let i = wordEnd;
@@ -687,6 +691,21 @@ export async function call() {
   check("invoke scanner finds literals incl. nested generics + multiline", JSON.stringify(staticNames) === JSON.stringify(["alpha", "beta", "delta", "gamma"]));
   check("invoke scanner skips comments, strings, declarations and member calls", calls.length === 5);
   check("invoke scanner detects template placeholder", templates.length === 1 && templates[0].placeholders.join(",") === "app");
+
+  const exportSample = `
+import { invoke } from "@tauri-apps/api/core";
+import { invoke as invokeAlias } from "@tauri-apps/api/core";
+export { invoke };
+export { invoke as reExported } from "@tauri-apps/api/core";
+export const run = () => invoke("exported_arrow");
+export function run2() { return invoke("exported_fn"); }
+export default function () { return invoke<{ ok: boolean }>("exported_default"); }
+`;
+  const exported = scanInvokeCalls(exportSample).map((c) => c.name);
+  check(
+    "exported arrow/function bodies still scanned; import and export { ... } declarations skipped",
+    JSON.stringify(exported) === JSON.stringify(["exported_arrow", "exported_fn", "exported_default"]),
+  );
 
   const appSpecs = `
 export const X = {
