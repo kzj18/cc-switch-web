@@ -48,9 +48,16 @@ provider 格式元数据）重新搬进来；上游行为与验收不等价时�
 - 版本与依赖：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`
 - 文档 / 脚本 / CI / 测试：`docs/*`、`scripts/*`、`.github/*`、`tests/*`、`src-tauri/tests/*`
 
-以上即 `.github/overlay-allowlist.txt`，由 `scripts/overlay-guard.sh` 在本地和 CI
-（`.github/workflows/overlay-guard.yml`）检查：`git diff --name-only base...HEAD` 的每个路径都必须命中白名单。
-新增白名单条目必须在同一提交里更新本文件并说明理由。
+以上即 `.github/overlay-allowlist.txt` 的内容。CI（`.github/workflows/`）：
+
+- `overlay-guard.yml`：`scripts/overlay-guard.sh` 校验 `git diff --name-only base...HEAD` 的每个路径都命中白名单；
+  新增白名单条目必须在同一提交里更新本文件并说明理由。
+- `web-check.yml`：Linux（ubuntu-22.04）上跑 `pnpm build:web`、`pnpm typecheck`、`web-parity.mjs --strict`、
+  `cargo check --locked --features web --tests`。
+
+> 本地 Windows 上 `cargo check --features web` 会在上游 Windows 专用桌面代码（`src/lib.rs` 的 webview2
+> 引用）报错，且本地 `rust-toolchain.toml` 锁定的 1.95 可能不可得；Rust 侧验证以 Linux CI 或 Linux 构建机为准，
+> Windows 本地可验证 `pnpm build:web` / `typecheck` / `web-parity.mjs` / `overlay-guard.sh`。
 
 dowdsa 自带的 `scripts/sync-upstream.sh`、`scripts/publish-repos.sh` 属于 vendor 层，**本维护线不使用**。
 
@@ -71,11 +78,13 @@ scripts/vendor-sync.sh web-v4.0.67 --apply     # 真正 fast-forward base/web �
 bash scripts/overlay-guard.sh base/web          # overlay 只改了白名单
 node scripts/web-parity.mjs --strict            # 未覆盖: 0
 pnpm install --frozen-lockfile && pnpm build:web
-RUSTUP_TOOLCHAIN=stable cargo check --features web --manifest-path src-tauri/Cargo.toml
+# Rust 侧（Linux 构建机，或 web-check.yml CI）：
+cargo check --locked --features web --tests --manifest-path src-tauri/Cargo.toml
 ```
 
-> 本地若 `rust-toolchain.toml` 锁定的 1.95 工具链不可得，可临时用 `RUSTUP_TOOLCHAIN=stable`
-> 覆盖（CI ubuntu 会按 `rust-toolchain.toml` 安装）。最终构建以 `src-tauri/Cargo.toml` 为准。
+> `rust-toolchain.toml` 锁定 1.95；Linux 上 `rustup` 会按该文件安装。Windows 本地 `cargo check` 会先卡在
+> 上游 Windows 专用桌面代码（`src/lib.rs` 的 webview2），Rust 验证以 Linux 为准；本地可验证
+> `pnpm build:web`、`pnpm typecheck`、`web-parity.mjs --strict`、`overlay-guard.sh`。
 
 发版提交：同步 bump `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、
 `src-tauri/tauri.conf.json` 四处版本号；在验证通过的 `v5/main` 提交上打 `v5.x.y` tag 并 push
