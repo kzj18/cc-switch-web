@@ -1,0 +1,22 @@
+name: overlay-guard
+
+on:
+  push:
+    branches: [v5/main]
+  pull_request:
+    branches: [v5/main]
+
+permissions:
+  contents: read
+
+jobs:
+  overlay-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fetch base/web
+        run: git fetch --no-tags origin +refs/heads/base/web:refs/remotes/origin/base/web
+      - name: Check overlay allowlist
+        run: bash scripts/overlay-guard.sh origin/base/web

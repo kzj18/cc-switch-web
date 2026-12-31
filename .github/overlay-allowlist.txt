@@ -1,0 +1,37 @@
+# overlay-guard 白名单：v5/main 的 overlay 提交只允许改动下列路径。
+# 语法：每行一个 bash `case` glob（`*` 匹配任意字符，含 `/`）；`#` 开头为注释。
+# 新增条目必须说明理由：改哪些行、为什么上游文件不能避免。
+
+# overlay 自有代码
+src-tauri/src/web/toolbox_compat.rs
+src-tauri/src/web/toolbox_compat/*
+src-tauri/src/toolbox/*
+
+# 集成挂载点（只允许最小改动：路由挂载、模块声明、认证中间件）
+src-tauri/src/web/server.rs
+src-tauri/src/web/mod.rs
+src-tauri/src/web/auth.rs
+
+# MCP per-client override 钩子（Toolbox 的 cc-switch-matrix 依赖该能力）
+src-tauri/src/app_config.rs
+src-tauri/src/database/dao/mcp.rs
+src-tauri/src/mcp/conversion.rs
+src-tauri/src/mcp/opencode.rs
+src-tauri/src/mcp/sync.rs
+src-tauri/src/opencode_config.rs
+src-tauri/src/services/mcp.rs
+
+# 版本号与依赖（发版提交 / 新增依赖）
+package.json
+src-tauri/tauri.conf.json
+src-tauri/Cargo.toml
+src-tauri/Cargo.lock
+README.md
+.gitignore
+
+# 文档、脚本、CI 与测试
+docs/*
+scripts/*
+.github/*
+tests/*
+src-tauri/tests/*
