@@ -16,36 +16,19 @@ concurrency:
 
 jobs:
   linux-web-check:
-    name: Linux web build check
+    name: Linux web check and tests
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Fetch guard/main and base/web
-        run: |
-          git fetch --no-tags origin \
-            +refs/heads/guard/main:refs/remotes/origin/guard/main \
-            +refs/heads/base/web:refs/remotes/origin/base/web
-
-      - name: Load trusted guard script from guard/main
-        run: git show 'origin/guard/main:scripts/overlay-guard.sh' > "$RUNNER_TEMP/overlay-guard.sh"
-
-      - name: Guard self-test
-        run: bash "$RUNNER_TEMP/overlay-guard.sh" --self-test
-
-      - name: Overlay allowlist guard (trusted allowlist from guard/main)
-        run: bash "$RUNNER_TEMP/overlay-guard.sh" --base origin/base/web --allowlist-ref origin/guard/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Vendor-sync self-test
         run: bash scripts/vendor-sync.sh --self-test
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Install frontend dependencies and build Web assets
         run: |
@@ -69,10 +52,84 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: v5-web-check
 
       - name: Cargo check (web feature, lib + tests)
         run: cargo check --locked --features web --tests --manifest-path src-tauri/Cargo.toml
+
+      - name: Cargo test (integration suite, web feature)
+        run: cargo test --locked --features web --test integration --manifest-path src-tauri/Cargo.toml -- --test-threads=2
+
+  linux-release-build:
+    name: Linux release build and embedded smoke
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Build Web assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:web
+
+      - name: Install Tauri Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file pkg-config libssl-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libxdo-dev libsoup-3.0-dev
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: v5-release-build
+
+      - name: Cargo build (release, web feature)
+        run: cargo build --locked --release --features web --manifest-path src-tauri/Cargo.toml
+
+      - name: Smoke test release binary (embedded frontend)
+        run: |
+          set -euo pipefail
+          bin="$GITHUB_WORKSPACE/src-tauri/target/release/cc-switch"
+          [ -x "$bin" ] || { echo "::error::missing release binary: $bin"; exit 1; }
+          export CC_SWITCH_WEB_HOME="$RUNNER_TEMP/ccsw-home"
+          export CC_SWITCH_WEB_HOST=127.0.0.1
+          export CC_SWITCH_WEB_PORT=18787
+          mkdir -p "$CC_SWITCH_WEB_HOME"
+          # 从没有 dist-web/ 的目录启动，确认前端来自 rust-embed 内嵌产物而不是磁盘目录
+          mkdir -p "$RUNNER_TEMP/ccsw-run"
+          cd "$RUNNER_TEMP/ccsw-run"
+          "$bin" --web > "$RUNNER_TEMP/ccsw-web.log" 2>&1 &
+          pid=$!
+          cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          ok=0
+          for _ in $(seq 1 45); do
+            if curl -fsS "http://127.0.0.1:18787/api/health" >/dev/null 2>&1; then ok=1; break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::release binary did not become healthy"
+            cat "$RUNNER_TEMP/ccsw-web.log" || true
+            exit 1
+          fi
+          curl -fsS "http://127.0.0.1:18787/api/health"; echo
+          curl -fsS "http://127.0.0.1:18787/" | grep -qi "<!doctype html" \
+            || { echo "::error::embedded index.html was not served"; cat "$RUNNER_TEMP/ccsw-web.log" || true; exit 1; }
+          cleanup
+          trap - EXIT
+          sha256sum "$bin"

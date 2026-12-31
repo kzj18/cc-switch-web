@@ -63,12 +63,17 @@ provider 格式元数据）重新搬进来；上游行为与验收不等价时�
 - `scripts/overlay-guard.sh --self-test` 自带正反用例（允许改动、核心文件改动、`git mv` 绕过、
   非 ASCII 路径、改白名单自修改、通配符规则、缺失 pinned 引用、base 非祖先）。
 
-CI（`.github/workflows/`）：
+CI（`.github/workflows/`，所有 Action 固定到 commit SHA 并以注释标注版本）：
 
-- `overlay-guard.yml`：fetch `origin/guard/main` 与 `origin/base/web` → 从 `guard/main` 取出守卫脚本 →
-  `--self-test` → `--base origin/base/web --allowlist-ref origin/guard/main`。
-- `web-check.yml`：同样的可信守卫步骤 + `scripts/vendor-sync.sh --self-test` + `pnpm build:web`、
-  `pnpm typecheck`、`web-parity.mjs --strict`、`cargo check --locked --features web --tests`。
+- `overlay-guard.yml`（唯一负责守卫）：fetch `origin/guard/main` 与 `origin/base/web` → 从 `guard/main` 取出
+  守卫脚本 → `--self-test` → `--base origin/base/web --allowlist-ref origin/guard/main`。
+- `web-check.yml`：
+  - `linux-web-check`：`scripts/vendor-sync.sh --self-test`、`pnpm build:web`、`pnpm typecheck`、
+    `web-parity.mjs --strict`、`cargo check --locked --features web --tests`、
+    `cargo test --locked --features web --test integration`；
+  - `linux-release-build`（push `v5/main` / `workflow_dispatch`，PR 跳过）：`cargo build --locked --release --features web`，
+    再在没有 `dist-web/` 的目录以 `CC_SWITCH_WEB_HOME=<tmp>` 启动 release 二进制做冒烟（`/api/health` 返回 ok、
+    `/` 由 `rust-embed` 内嵌产物返回 `index.html`），最后输出二进制 SHA-256。
 
 > 本地 Windows 上 `cargo check --features web` 会在上游 Windows 专用桌面代码
 > （`src-tauri/src/lib.rs` 的 webview2 引用）报错，且本地 `rust-toolchain.toml` 锁定的 1.95 可能不可得；
