@@ -3,11 +3,14 @@
 //! 提供 MCP 服务器的 CRUD 操作。
 
 use super::{Rows, UnreadableEntry};
-use crate::app_config::{AppType, McpApps, McpServer};
+use crate::app_config::{AppType, McpAppOverrides, McpApps, McpServer};
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use indexmap::IndexMap;
 use rusqlite::{params, OptionalExtension, Row};
+
+/// settings 表中保存 MCP per-client override 的键（独立于共享定义与普通导入导出）。
+const MCP_APP_OVERRIDES_KEY: &str = "mcp_app_overrides_v1";
 
 const MCP_SERVER_SELECT: &str =
     "SELECT id, name, server_config, description, homepage, docs, tags, enabled_claude, enabled_codex, enabled_gemini, enabled_grokbuild, enabled_opencode, enabled_hermes, enabled_mcode, enabled_pi, enabled_agy, enabled_kimi, enabled_omp, enabled_dsh, enabled_copilot, enabled_workbuddy, enabled_codebuddy, enabled_zcode, enabled_qoder, enabled_stepcode FROM mcp_servers";
@@ -235,12 +238,90 @@ impl Database {
         Ok(())
     }
 
-    /// 删除 MCP 服务器
+    /// 删除 MCP 服务器（同一事务内清理该 ID 的 per-client override，避免被复用 ID 继承）
     pub fn delete_mcp_server(&self, id: &str) -> Result<(), AppError> {
-        let conn = lock_conn!(self.conn);
-        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
             .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![MCP_APP_OVERRIDES_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(raw) = raw {
+            if let Ok(mut overrides) = serde_json::from_str::<McpAppOverrides>(&raw) {
+                if overrides.remove(id).is_some() {
+                    let serialized = serde_json::to_string(&overrides).map_err(|e| {
+                        AppError::Database(format!("Failed to serialize MCP overrides: {e}"))
+                    })?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                        params![MCP_APP_OVERRIDES_KEY, serialized],
+                    )
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                }
+            }
+        }
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    /// 读取所有 MCP per-client override；没有记录时返回空表。
+    pub fn get_mcp_app_overrides(&self) -> Result<McpAppOverrides, AppError> {
+        let conn = lock_conn!(self.conn);
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![MCP_APP_OVERRIDES_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        match raw {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| AppError::Database(format!("Invalid MCP CLI overrides: {e}"))),
+            None => Ok(McpAppOverrides::new()),
+        }
+    }
+
+    /// 在单个事务里读改写 MCP per-client override；闭包返回 `Err` 时整体回滚。
+    pub fn update_mcp_app_overrides<R>(
+        &self,
+        update: impl FnOnce(&mut McpAppOverrides) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        let mut conn = lock_conn!(self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![MCP_APP_OVERRIDES_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut overrides: McpAppOverrides = match raw {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| AppError::Database(format!("Invalid MCP CLI overrides: {e}")))?,
+            None => McpAppOverrides::new(),
+        };
+        let result = update(&mut overrides)?;
+        let serialized = serde_json::to_string(&overrides)
+            .map_err(|e| AppError::Database(format!("Failed to serialize MCP overrides: {e}")))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            params![MCP_APP_OVERRIDES_KEY, serialized],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit().map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(result)
     }
 }
 

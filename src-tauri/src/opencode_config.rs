@@ -658,6 +658,185 @@ pub fn get_mcp_servers() -> Result<Map<String, Value>, AppError> {
     Ok(servers)
 }
 
+/// Per-client override 写入：与 [`set_mcp_server`] 的布局规则一致（v2 写 `mcp.servers.<id>`，
+/// 并清理被遮蔽的 flat 同名项；v1 写平铺 `mcp.<id>`），但会：
+/// - 保留主机特有的 OAuth、timeout、cwd 与扩展字段，只重建传输字段和本次 `owned_fields`；
+/// - 在 v2 布局下用 `disabled: !enabled` 表达停用：`enabled=false` 时若条目不存在则不创建，
+///   若主机侧已被别的程序改成启用状态则返回冲突，避免覆盖并发改动。
+pub(crate) fn set_mcp_server_with_fields(
+    id: &str,
+    spec: Value,
+    owned_fields: &[String],
+    enabled: bool,
+) -> Result<(), AppError> {
+    if !spec.is_object() {
+        return Err(AppError::McpValidation(
+            "OpenCode MCP server must be an object".into(),
+        ));
+    }
+    try_edit_config(get_opencode_config_path, |full_config| {
+        let native = native_mcp_servers(full_config).is_some();
+        if !enabled {
+            let existing = native
+                .then(|| {
+                    full_config
+                        .pointer("/mcp/servers")
+                        .and_then(|servers| servers.get(id))
+                })
+                .flatten();
+            match existing {
+                None => return Ok(()),
+                Some(entry) if entry.get("disabled").and_then(Value::as_bool) == Some(true) => {}
+                Some(_) => {
+                    return Err(AppError::Conflict(
+                        "OpenCode MCP enablement has changed in its live configuration".into(),
+                    ));
+                }
+            }
+        }
+        let mut incoming = spec.as_object().expect("spec is object").clone();
+        if native {
+            let mcp = &mut full_config["mcp"];
+            // 与被遮蔽的 flat 同名项冲突：清理掉，避免 v2 下出现重复/遮蔽。
+            if !mcp.get(id).is_some_and(|v| is_mcp_reserved_key(id, v)) {
+                if let Some(mcp) = mcp.as_object_mut() {
+                    mcp.remove(id);
+                }
+            }
+            incoming.remove("enabled");
+            incoming.remove("disabled");
+            if !enabled {
+                incoming.insert("disabled".into(), json!(true));
+            }
+            let mut merged = full_config["mcp"]["servers"]
+                .get(id)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for key in [
+                "type",
+                "command",
+                "args",
+                "environment",
+                "env",
+                "url",
+                "headers",
+                "enabled",
+                "disabled",
+            ] {
+                merged.remove(key);
+            }
+            for key in owned_fields {
+                merged.remove(key);
+            }
+            merged.extend(incoming);
+            full_config["mcp"]["servers"][id] = Value::Object(merged);
+            return Ok(());
+        }
+        // v1 平铺布局
+        if !full_config.get("mcp").is_some_and(Value::is_object) {
+            if full_config.get("mcp").is_some() {
+                log::warn!(
+                    "OpenCode 的 MCP 服务配置格式有误，将清空原有 MCP 服务配置，再保存当前服务"
+                );
+            }
+            full_config["mcp"] = json!({});
+        }
+        let mut merged = full_config["mcp"]
+            .get(id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for key in [
+            "type",
+            "command",
+            "args",
+            "environment",
+            "env",
+            "url",
+            "headers",
+            "enabled",
+            "disabled",
+        ] {
+            merged.remove(key);
+        }
+        for key in owned_fields {
+            merged.remove(key);
+        }
+        merged.extend(incoming);
+        full_config["mcp"][id] = Value::Object(merged);
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// 统一 MCP 格式 → OpenCode MCP 条目（`local`/`remote`），并透传 OpenCode 原生扩展字段
+/// （`oauth`/`timeout`/`cwd`/`codemode`/`protocol`），供 per-client override 使用。
+pub(crate) fn convert_unified_mcp_to_opencode(
+    spec: &Value,
+) -> Result<Value, AppError> {
+    let obj = spec
+        .as_object()
+        .ok_or_else(|| AppError::McpValidation("MCP spec must be a JSON object".into()))?;
+    let typ = crate::mcp::validation::spec_transport_type(spec);
+    let mut result = serde_json::Map::new();
+    match typ {
+        "stdio" => {
+            result.insert("type".into(), json!("local"));
+            let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let mut command_arr = vec![json!(cmd)];
+            if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
+                for arg in args {
+                    command_arr.push(arg.clone());
+                }
+            }
+            result.insert("command".into(), Value::Array(command_arr));
+            if let Some(env) = obj.get("env") {
+                if env.is_object() && !env.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    result.insert("environment".into(), env.clone());
+                }
+            }
+            result.insert("enabled".into(), json!(true));
+        }
+        "sse" | "http" => {
+            result.insert("type".into(), json!("remote"));
+            if let Some(url) = obj.get("url") {
+                result.insert("url".into(), url.clone());
+            }
+            if let Some(headers) = obj.get("headers") {
+                if headers.is_object() && !headers.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    result.insert("headers".into(), headers.clone());
+                }
+            }
+            result.insert("enabled".into(), json!(true));
+        }
+        _ => {
+            return Err(AppError::McpValidation(format!("Unknown MCP type: {typ}")));
+        }
+    }
+    for key in ["oauth", "timeout", "cwd", "codemode", "protocol"] {
+        if let Some(value) = obj.get(key) {
+            result.insert(key.into(), value.clone());
+        }
+    }
+    Ok(Value::Object(result))
+}
+
+/// Per-client override 的 OpenCode 写入入口（在 OpenCode 目录存在时才写）。
+pub(crate) fn sync_mcp_server_to_opencode_with_fields(
+    id: &str,
+    unified_spec: &Value,
+    owned_fields: &[String],
+    enabled: bool,
+) -> Result<(), AppError> {
+    let dir = get_opencode_dir();
+    if !dir.try_exists().map_err(|e| AppError::io(&dir, e))? {
+        return Ok(());
+    }
+    let opencode_spec = convert_unified_mcp_to_opencode(unified_spec)?;
+    set_mcp_server_with_fields(id, opencode_spec, owned_fields, enabled)
+}
+
 /// Writes into `mcp.servers` when the file already uses the v2 layout, otherwise
 /// as a flat `mcp.<id>` entry, which both v1 and v2 load.
 pub fn set_mcp_server(id: &str, config: Value) -> Result<(), AppError> {

@@ -19,7 +19,7 @@ use crate::app_config::{McpApps, McpServer, MultiAppConfig};
 use crate::error::AppError;
 use crate::opencode_config;
 
-use super::validation::{spec_transport_type, validate_server_spec};
+use super::validation::validate_server_spec;
 
 // ============================================================================
 // Helper Functions
@@ -42,66 +42,7 @@ fn should_sync_opencode_mcp() -> Result<bool, AppError> {
 /// - `stdio` → `local`, command+args → command array, env → environment
 /// - `sse`/`http` → `remote`, url preserved
 pub fn convert_to_opencode_format(spec: &Value) -> Result<Value, AppError> {
-    let obj = spec
-        .as_object()
-        .ok_or_else(|| AppError::McpValidation("MCP spec must be a JSON object".into()))?;
-
-    let typ = spec_transport_type(spec);
-
-    let mut result = serde_json::Map::new();
-
-    match typ {
-        "stdio" => {
-            // Convert to "local" type
-            result.insert("type".into(), json!("local"));
-
-            // Merge command and args into a single array
-            let cmd = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let mut command_arr = vec![json!(cmd)];
-
-            if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
-                for arg in args {
-                    command_arr.push(arg.clone());
-                }
-            }
-            result.insert("command".into(), Value::Array(command_arr));
-
-            // Convert env → environment
-            if let Some(env) = obj.get("env") {
-                if env.is_object() && !env.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                    result.insert("environment".into(), env.clone());
-                }
-            }
-
-            // Add enabled flag (OpenCode expects this)
-            result.insert("enabled".into(), json!(true));
-        }
-        "sse" | "http" => {
-            // Convert to "remote" type
-            result.insert("type".into(), json!("remote"));
-
-            // Preserve url
-            if let Some(url) = obj.get("url") {
-                result.insert("url".into(), url.clone());
-            }
-
-            // Convert headers if present
-            if let Some(headers) = obj.get("headers") {
-                if headers.is_object() && !headers.as_object().map(|o| o.is_empty()).unwrap_or(true)
-                {
-                    result.insert("headers".into(), headers.clone());
-                }
-            }
-
-            // Add enabled flag
-            result.insert("enabled".into(), json!(true));
-        }
-        _ => {
-            return Err(AppError::McpValidation(format!("Unknown MCP type: {typ}")));
-        }
-    }
-
-    Ok(Value::Object(result))
+    opencode_config::convert_unified_mcp_to_opencode(spec)
 }
 
 // ============================================================================

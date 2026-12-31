@@ -285,6 +285,64 @@ impl Default for McpRoot {
     }
 }
 
+// ---------------------------------------------------------------------------
+// MCP per-client override（Toolbox 兼容层使用；存储于 settings 表，独立于共享定义）
+// ---------------------------------------------------------------------------
+
+/// 某个 MCP 在单个 CLI 上的合并补丁（JSON merge patch：`null` 删除键，对象递归合并，其余覆盖）。
+pub type McpAppPatch = serde_json::Map<String, serde_json::Value>;
+/// `MCP ID -> CLI 名称 -> 补丁`。
+pub type McpAppOverrides = HashMap<String, HashMap<String, McpAppPatch>>;
+
+/// 取某个 MCP 在指定 CLI 上的补丁。
+pub fn mcp_app_override<'a>(
+    overrides: &'a McpAppOverrides,
+    id: &str,
+    app: &AppType,
+) -> Option<&'a McpAppPatch> {
+    overrides.get(id)?.get(app.as_str())
+}
+
+/// 共享定义叠加该 CLI 的补丁后的实际 spec；没有补丁时等于原定义。
+pub fn mcp_spec_for_app(
+    server: &McpServer,
+    overrides: &McpAppOverrides,
+    app: &AppType,
+) -> serde_json::Value {
+    let mut spec = server.server.clone();
+    if let Some(patch) = mcp_app_override(overrides, &server.id, app) {
+        merge_mcp_patch(&mut spec, patch);
+    }
+    spec
+}
+
+/// JSON merge patch（RFC 7396 语义）：`null` 删键，对象递归，其余覆盖；目标不是对象时重置为对象。
+pub fn merge_mcp_patch(target: &mut serde_json::Value, patch: &McpAppPatch) {
+    merge_value_patch(target, patch);
+}
+
+fn merge_value_patch(target: &mut serde_json::Value, patch: &McpAppPatch) {
+    use serde_json::Value;
+    if !target.is_object() {
+        *target = Value::Object(McpAppPatch::new());
+    }
+    let object = target.as_object_mut().expect("object initialized");
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                object.remove(key);
+            }
+            Value::Object(inner) => {
+                let next = object.entry(key.clone()).or_insert(Value::Null);
+                merge_value_patch(next, inner);
+            }
+            _ => {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// Prompt 配置：单客户端维度
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PromptConfig {

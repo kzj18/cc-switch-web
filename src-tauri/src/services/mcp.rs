@@ -1,7 +1,10 @@
 use indexmap::IndexMap;
 use std::collections::HashSet;
 
-use crate::app_config::{AppType, McpApps, McpServer, MultiAppConfig};
+use crate::app_config::{
+    mcp_app_override, mcp_spec_for_app, AppType, McpAppOverrides, McpAppPatch, McpApps, McpServer,
+    MultiAppConfig,
+};
 use crate::database::UnreadableEntry;
 use crate::error::AppError;
 use crate::mcp;
@@ -350,9 +353,144 @@ impl McpService {
             }
         }
 
-        // 同步到各个启用的应用
-        Self::sync_server_to_apps(&server)?;
+        // 同步到各个启用的应用（带上各 CLI 的 per-client override 补丁）
+        let overrides = state.db.get_mcp_app_overrides()?;
+        Self::sync_server_to_apps(&server, &overrides)?;
 
+        Ok(())
+    }
+
+    /// 所有 MCP 的 per-client override（过滤掉已不存在的 MCP ID）。
+    pub fn app_overrides(state: &AppState) -> Result<McpAppOverrides, AppError> {
+        let mut overrides = state.db.get_mcp_app_overrides()?;
+        let servers = state.db.get_mcp_server_rows()?.readable;
+        overrides.retain(|id, _| servers.contains_key(id));
+        Ok(overrides)
+    }
+
+    /// 保存/清除某个 MCP 在指定 CLI 上的差异补丁（乐观锁）。
+    ///
+    /// 前置条件：`expected_server` 等于当前共享定义、`expected_enabled` 等于该 CLI 当前开关、
+    /// `expected_override` 等于当前补丁（`None` 表示没有）。任一不符返回 `AppError::Conflict`（HTTP 409）。
+    /// OpenCode 使用原生 `disabled` 字段与字段归属清理；Claude/Codex/Gemini 直接重写该 CLI 的条目。
+    pub fn set_app_override(
+        state: &AppState,
+        id: &str,
+        app: AppType,
+        expected_server: serde_json::Value,
+        expected_enabled: bool,
+        expected_override: Option<McpAppPatch>,
+        patch: Option<McpAppPatch>,
+    ) -> Result<(), AppError> {
+        if !matches!(
+            app,
+            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode
+        ) {
+            return Err(AppError::McpValidation("Unsupported MCP client".into()));
+        }
+        if patch.as_ref().is_some_and(|value| {
+            value.is_empty()
+                || value.keys().any(|key| {
+                    matches!(key.as_str(), "id" | "enabled" | "disabled" | "apps")
+                        || (app == AppType::OpenCode
+                            && !matches!(
+                                key.as_str(),
+                                "type"
+                                    | "command"
+                                    | "args"
+                                    | "env"
+                                    | "url"
+                                    | "headers"
+                                    | "oauth"
+                                    | "timeout"
+                                    | "cwd"
+                                    | "codemode"
+                                    | "protocol"
+                            ))
+                })
+        }) {
+            return Err(AppError::McpValidation(
+                "Invalid MCP override fields".into(),
+            ));
+        }
+        let server = state
+            .db
+            .get_mcp_server_rows()?
+            .readable
+            .get(id)
+            .cloned()
+            .ok_or_else(|| AppError::Conflict("MCP definition no longer exists".into()))?;
+
+        state.db.update_mcp_app_overrides(|overrides| {
+            let current_override = mcp_app_override(overrides, id, &app).cloned();
+            if server.server != expected_server
+                || server.apps.is_enabled_for(&app) != expected_enabled
+                || current_override != expected_override
+            {
+                return Err(AppError::Conflict(
+                    "MCP definition or CLI override changed".into(),
+                ));
+            }
+            let previous_fields: Vec<String> = expected_override
+                .iter()
+                .flat_map(|value| value.keys().cloned())
+                .collect();
+            if let Some(patch) = patch {
+                overrides
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(app.as_str().to_owned(), patch);
+            } else if let Some(apps) = overrides.get_mut(id) {
+                apps.remove(app.as_str());
+                if apps.is_empty() {
+                    overrides.remove(id);
+                }
+            }
+            let spec = mcp_spec_for_app(&server, overrides, &app);
+            crate::mcp::validation::validate_server_spec(&spec)?;
+            if app == AppType::OpenCode {
+                let mut fields = previous_fields;
+                if let Some(patch) = mcp_app_override(overrides, id, &app) {
+                    fields.extend(patch.keys().cloned());
+                }
+                fields.sort();
+                fields.dedup();
+                crate::opencode_config::sync_mcp_server_to_opencode_with_fields(
+                    id,
+                    &spec,
+                    &fields,
+                    expected_enabled,
+                )?;
+            } else if expected_enabled {
+                Self::sync_server_to_app_with_spec(&server, &app, &spec)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// 把单个服务器按指定 spec 写入某个 MCP CLI（仅支持 per-client override 覆盖的四个 CLI）。
+    fn sync_server_to_app_with_spec(
+        server: &McpServer,
+        app: &AppType,
+        spec: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        if !Feature::Mcp.enabled_for(app) {
+            return Ok(());
+        }
+        match app {
+            AppType::Claude => {
+                mcp::sync_single_server_to_claude(&server.id, spec)?;
+                crate::services::claude_account::sync_all_shared(
+                    &crate::config::get_app_config_dir(),
+                );
+            }
+            AppType::Codex => mcp::sync_single_server_to_codex(&server.id, spec)?,
+            AppType::Gemini => mcp::sync_single_server_to_gemini(&server.id, spec)?,
+            AppType::OpenCode => {
+                mcp::sync_single_server_to_opencode(&server.id, spec)?;
+            }
+            _ => return Err(AppError::McpValidation("Unsupported MCP client".into())),
+        }
         Ok(())
     }
 
@@ -570,9 +708,10 @@ impl McpService {
             .db
             .update_mcp_server_app_enabled(server_id, &app, enabled)?
         {
-            // 同步到对应应用
+            // 同步到对应应用（带上该 CLI 的 override 补丁）
             if enabled {
-                Self::sync_server_to_app(&server, &app)?;
+                let overrides = state.db.get_mcp_app_overrides()?;
+                Self::sync_server_to_app(&server, &app, &overrides)?;
             } else {
                 Self::remove_server_from_app(server_id, &app)?;
             }
@@ -582,25 +721,33 @@ impl McpService {
     }
 
     /// 将 MCP 服务器同步到所有启用的应用
-    fn sync_server_to_apps(server: &McpServer) -> Result<(), AppError> {
+    fn sync_server_to_apps(
+        server: &McpServer,
+        overrides: &McpAppOverrides,
+    ) -> Result<(), AppError> {
         for app in server.apps.enabled_apps() {
             if commits_with_db(&app) {
                 continue; // Already written before saving the managed state.
             }
-            Self::sync_server_to_app(server, &app)?;
+            Self::sync_server_to_app(server, &app, overrides)?;
         }
 
         Ok(())
     }
 
-    /// 将 MCP 服务器同步到指定应用
-    fn sync_server_to_app(server: &McpServer, app: &AppType) -> Result<(), AppError> {
+    /// 将 MCP 服务器同步到指定应用（per-client override 只影响 Claude/Codex/Gemini/OpenCode）
+    fn sync_server_to_app(
+        server: &McpServer,
+        app: &AppType,
+        overrides: &McpAppOverrides,
+    ) -> Result<(), AppError> {
         if !Feature::Mcp.enabled_for(app) {
             return Ok(());
         }
         match app {
             AppType::Claude => {
-                mcp::sync_single_server_to_claude(&server.id, &server.server)?;
+                let spec = mcp_spec_for_app(server, overrides, app);
+                mcp::sync_single_server_to_claude(&server.id, &spec)?;
                 // 各官方账号目录镜像默认 .claude.json 的 mcpServers
                 crate::services::claude_account::sync_all_shared(
                     &crate::config::get_app_config_dir(),
@@ -611,16 +758,26 @@ impl McpService {
             }
             AppType::Codex => {
                 // Codex uses TOML format, must use the correct function
-                mcp::sync_single_server_to_codex(&server.id, &server.server)?;
+                let spec = mcp_spec_for_app(server, overrides, app);
+                mcp::sync_single_server_to_codex(&server.id, &spec)?;
             }
             AppType::Gemini => {
-                mcp::sync_single_server_to_gemini(&server.id, &server.server)?;
+                let spec = mcp_spec_for_app(server, overrides, app);
+                mcp::sync_single_server_to_gemini(&server.id, &spec)?;
             }
             AppType::GrokBuild => {
                 mcp::sync_single_server_to_grokbuild(&server.id, &server.server)?;
             }
             AppType::OpenCode => {
-                mcp::sync_single_server_to_opencode(&server.id, &server.server)?;
+                if let Some(patch) = mcp_app_override(overrides, &server.id, app) {
+                    let spec = mcp_spec_for_app(server, overrides, app);
+                    let fields: Vec<String> = patch.keys().cloned().collect();
+                    crate::opencode_config::sync_mcp_server_to_opencode_with_fields(
+                        &server.id, &spec, &fields, true,
+                    )?;
+                } else {
+                    mcp::sync_single_server_to_opencode(&server.id, &server.server)?;
+                }
             }
             AppType::OpenClaw => {
                 // OpenClaw MCP support is still in development (Issue #4834)
@@ -711,10 +868,11 @@ impl McpService {
     /// 保留调用方的可见性。
     pub fn sync_all_enabled(state: &AppState) -> Result<(), AppError> {
         let servers = Self::get_all_servers(state)?;
+        let overrides = state.db.get_mcp_app_overrides()?;
 
         let mut failures: Vec<String> = Vec::new();
         for app in Feature::Mcp.apps() {
-            if let Err(err) = Self::project_servers_to_app(&servers, &app) {
+            if let Err(err) = Self::project_servers_to_app(&servers, &app, &overrides) {
                 log::warn!("同步 MCP 到 {app:?} 失败: {err}");
                 failures.push(format!("{}: {err}", app.as_str()));
             }
@@ -735,7 +893,8 @@ impl McpService {
     /// 牵连进目标应用的关键路径。
     pub fn sync_enabled_for_app(state: &AppState, app: &AppType) -> Result<(), AppError> {
         let servers = Self::get_all_servers(state)?;
-        Self::project_servers_to_app(&servers, app)
+        let overrides = state.db.get_mcp_app_overrides()?;
+        Self::project_servers_to_app(&servers, app, &overrides)
     }
 
     /// 应用重新启用、或 MCP 功能重新打开时调：先认领这个应用里已有的，再按库里的开关写一遍。
@@ -813,6 +972,7 @@ impl McpService {
     fn project_servers_to_app(
         servers: &IndexMap<String, McpServer>,
         app: &AppType,
+        overrides: &McpAppOverrides,
     ) -> Result<(), AppError> {
         if matches!(app, AppType::OpenClaw | AppType::ClaudeDesktop)
             || !Feature::Mcp.enabled_for(app)
@@ -826,7 +986,7 @@ impl McpService {
         let mut failures: IndexMap<String, Vec<&str>> = IndexMap::new();
         for server in servers.values() {
             let result = if server.apps.is_enabled_for(app) {
-                Self::sync_server_to_app(server, app)
+                Self::sync_server_to_app(server, app, overrides)
             } else if !commits_with_db(app) {
                 Self::remove_server_from_app(&server.id, app)
             } else {
