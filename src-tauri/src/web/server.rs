@@ -697,6 +697,9 @@ async fn rpc_handler(
     if body.cmd == "get_session_image" {
         return session_image(&state, body.args).await;
     }
+    if body.cmd == "get_stepcode_current_state" {
+        return stepcode_current_state(&state).await;
+    }
     match rpc::dispatch(&state.ctx, &body.cmd, body.args).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => {
@@ -704,6 +707,47 @@ async fn rpc_handler(
             log::debug!("rpc `{}` 失败: {message}", body.cmd);
             json_error(status, code, message)
         }
+    }
+}
+
+/// 桌面命令 `get_stepcode_current_state` 的 Web 端等价实现。
+/// 与 `commands::stepcode::current_state` 保持相同字段（camelCase）与读取次序：
+/// 先持有 stepcode 的切换锁，再读取供应商/原生默认值/内置模型保留集合。
+async fn stepcode_current_state(state: &HttpState) -> Response {
+    let _guard = state
+        .ctx
+        .state
+        .proxy_service
+        .lock_switch_for_app("stepcode")
+        .await;
+    let result: Result<Value, String> = (|| {
+        let providers = crate::stepcode_config::get_providers().map_err(|e| e.to_string())?;
+        let reserved_default_model_ids: std::collections::BTreeSet<String> = providers
+            .values()
+            .flat_map(|config| crate::stepcode_config::model_ids(config))
+            .filter(|id| crate::stepcode_config::is_builtin_model(id))
+            .map(str::to_owned)
+            .collect();
+        let (default_provider_id, default_model) =
+            match crate::stepcode_config::read_stepcode_native_defaults() {
+                Ok(defaults) => (defaults.default_provider, defaults.default_model),
+                Err(error) => {
+                    let sanitized = error.to_string().replace(['\r', '\n'], " ");
+                    log::warn!("Failed to read Step Code default provider: {sanitized}");
+                    (None, None)
+                }
+            };
+        Ok(json!({
+            "enabledProviderIds": providers.into_keys().collect::<Vec<_>>(),
+            "defaultProviderId": default_provider_id,
+            "defaultModel": default_model,
+            "nativeAuthProviderIds": crate::stepcode_config::native_auth_provider_ids(),
+            "reservedDefaultModelIds": reserved_default_model_ids,
+        }))
+    })();
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", message),
     }
 }
 

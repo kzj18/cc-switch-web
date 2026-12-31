@@ -69,11 +69,21 @@ CI（`.github/workflows/`，所有 Action 固定到 commit SHA 并以注释标�
   守卫脚本 → `--self-test` → `--base origin/base/web --allowlist-ref origin/guard/main`。
 - `web-check.yml`：
   - `linux-web-check`：`scripts/vendor-sync.sh --self-test`、`pnpm build:web`、`pnpm typecheck`、
-    `web-parity.mjs --strict`、`cargo check --locked --features web --tests`、
+    `web-parity.mjs --self-test`、`web-parity.mjs --strict`、`cargo check --locked --features web --tests`、
     `cargo test --locked --features web --test integration`；
   - `linux-release-build`（push `v5/main` / `workflow_dispatch`，PR 跳过）：`cargo build --locked --release --features web`，
     再在没有 `dist-web/` 的目录以 `CC_SWITCH_WEB_HOME=<tmp>` 启动 release 二进制做冒烟（`/api/health` 返回 ok、
     `/` 由 `rust-embed` 内嵌产物返回 `index.html`），最后输出二进制 SHA-256。
+
+> `scripts/web-parity.mjs` 只校验**命令名落点**：前端扫描 `src/**`（含 `src/web/**`）的真实 `invoke(...)`
+> 调用（词法扫描，跳过注释/字符串/声明，支持嵌套泛型与多行），模板命令按同文件 `AppIdWith<"domain">`
+> 与 `appSpecs.ts` 的 `<domain>: true` 展开；RPC 侧只解析 `rpc.rs` 的 `dispatch()` 顶层 match 分支
+> （不混入嵌套 match 的字符串臂），再加上 `server.rs` 显式特殊处理（`rpc_handler` 的 `body.cmd == "..."`、
+> `rpc_stream` 唯一接受的 `body.cmd != "..."`）。**它不校验入参/返回/流式/错误语义**，不能当作契约等价证明；
+> 语义等价由 Stage 1 的黑盒 HTTP 契约测试保证。
+> 该修正暴露并补齐了一个旧脚本漏掉的动态命令：前端 ``invoke(`get_${app}_current_state`)`` 在
+> `piFamily`（pi / omp / stepcode）下会调用 `get_stepcode_current_state`，基线 `rpc.rs` 无对应分支，
+> 现由 `server.rs` 的特殊处理实现（与桌面 `commands::stepcode::current_state` 同字段同次序）。
 
 > 本地 Windows 上 `cargo check --features web` 会在上游 Windows 专用桌面代码
 > （`src-tauri/src/lib.rs` 的 webview2 引用）报错，且本地 `rust-toolchain.toml` 锁定的 1.95 可能不可得；

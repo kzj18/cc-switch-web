@@ -38,6 +38,9 @@ jobs:
       - name: Typecheck frontend
         run: pnpm typecheck
 
+      - name: Web RPC parity self-test
+        run: node scripts/web-parity.mjs --self-test
+
       - name: Web RPC parity
         run: node scripts/web-parity.mjs --strict
 
