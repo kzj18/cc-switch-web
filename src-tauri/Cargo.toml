@@ -66,7 +66,7 @@ async-stream = "0.3"
 bytes = "1.5"
 prost = "0.14"
 axum = "0.7"
-tower = { version = "0.4", features = ["util"] }
+tower = "0.4"
 tower-http = { version = "0.6", optional = true, default-features = false, features = ["fs"] }
 hyper = { version = "1.0", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy", "client-proxy-system"] }
@@ -202,3 +202,6 @@ opt-level = "z"
 serial_test = "3"
 tauri = { version = "2.8.2", features = ["test"] }
 tokio = { version = "1", features = ["test-util"] }
+# tower 本体是生产依赖（proxy 使用 tower::Service）；util feature 仅契约测试的
+# oneshot 需要，放 dev-dependencies 避免 release 构建启用该 feature。
+tower = { version = "0.4", features = ["util"] }

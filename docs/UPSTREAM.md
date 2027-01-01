@@ -187,6 +187,11 @@ Stage 1 兼容层（`src-tauri/src/web/toolbox_compat/`，2027-01-01 已实现�
 - 上游两处既有行为边界（未改动，保持记录）：`server.rs` 的 `client_ip()` 直接信任 `x-forwarded-for` 首项做
   登录限流（非受信反代直连可伪造绕过）；`/api/update/check` 未鉴权且会外联 `dowdsa/cc-switch-web`（GitHub）
   与 `lian-haoxiong/cc-switch-web`（Gitee）。
+- 反向代理部署提醒：本机 nginx/caddy/1Panel 转发时，axum 看到的 peer（`ConnectInfo`）是反代自身的
+  回环地址 `127.0.0.1`，兼容层（toolbox_compat）的 loopback 校验会把反代流量当作可信内网放行。
+  因此反代层必须默认拒绝外部访问 compat 段 `/api/capabilities`、`/api/system/csrf-token`、
+  `/api/providers/*`、`/api/mcp/*`、`/api/v1/mcp/*`、`/api/v2/opencode/*`（只放行受信内网或完全不暴露），
+  否则相当于把无界面的管理 API 直接暴露出去。
 - `get_stepcode_current_state` 在 `server.rs` 以特殊处理实现：`stepcode_current_state_payload()` 与桌面
   `StepCodeCurrentState` 对齐（`defaultModel` 仅 `Some` 时出现、`defaultProviderId` 始终出现；`config.toml`
   损坏时降级），同步文件 I/O 放进 `spawn_blocking`，单测 `stepcode_state_tests` 覆盖缺失/存在/损坏三种情况。
