@@ -1736,6 +1736,18 @@ impl Database {
             return Ok(());
         }
 
+        // kzj18 维护线给 opencode / global 等更多应用写过 proxy_config 行（2027-01-01
+        // 生产 v7 副本实测：claude/codex/gemini/global/opencode 五行）。farion 的表
+        // 结构对 app_type 有 CHECK 白名单（下面五个应用），直接拷贝会违反约束并中止
+        // 整个升级。这些应用在 farion v32 中本就没有代理能力，删行不会丢 v32 可用
+        // 的数据；kzj18 的增量代理配置随旧二进制的迁移前备份一起归档。
+        conn.execute(
+            "DELETE FROM proxy_config WHERE app_type NOT IN
+             ('claude','codex','gemini','grokbuild','agy')",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
         conn.execute("DROP TABLE IF EXISTS proxy_config_v14", [])
             .map_err(|e| AppError::Database(e.to_string()))?;
         conn.execute(
@@ -6016,7 +6028,9 @@ mod tests {
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
                 circuit_min_requests INTEGER NOT NULL DEFAULT 10
             );
-            INSERT INTO proxy_config (app_type, max_retries) VALUES ('claude', 6);",
+            INSERT INTO proxy_config (app_type, max_retries) VALUES ('claude', 6);
+            INSERT INTO proxy_config (app_type, max_retries) VALUES ('opencode', 3);
+            INSERT INTO proxy_config (app_type, max_retries) VALUES ('global', 3);",
         )?;
         Database::set_user_version(&conn, 7)?;
 
@@ -6036,6 +6050,12 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(existing, 6, "存量行必须保留（INSERT OR IGNORE 不覆盖）");
+        let legacy: i64 = conn.query_row(
+            "SELECT count(*) FROM proxy_config WHERE app_type IN ('opencode', 'global')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(legacy, 0, "kzj18 增量应用的行必须删除（CHECK 白名单外）");
         Ok(())
     }
 }
