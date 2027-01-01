@@ -109,19 +109,43 @@ jobs:
       - name: Cargo build (release, web feature)
         run: cargo build --locked --release --features web --manifest-path src-tauri/Cargo.toml
 
-      - name: Smoke test release binary (embedded frontend)
+      - name: Package self-contained Linux bundle (Ubuntu 20.04 compatible)
+        id: bundle
         run: |
           set -euo pipefail
           bin="$GITHUB_WORKSPACE/src-tauri/target/release/cc-switch"
           [ -x "$bin" ] || { echo "::error::missing release binary: $bin"; exit 1; }
+          ver="$(node -p "require('./package.json').version")"
+          arch="$(uname -m)"
+          out="$RUNNER_TEMP/ccsw-bundle"
+          art="$RUNNER_TEMP/ccsw-artifact"
+          mkdir -p "$art"
+          tarball="$art/cc-switch-web-v${ver}-linux-${arch}-ubuntu2204-bundle.tar.gz"
+          bash scripts/package-web-bundle.sh \
+            --binary "$bin" \
+            --out-dir "$out" \
+            --tarball "$tarball" \
+            --version "v${ver}" \
+            --commit "$GITHUB_SHA"
+          cp "$out/cc-switch.sha256" "$out/BUNDLE-META.txt" "$art/"
+          echo "artifact_name=cc-switch-web-v${ver}-linux-${arch}-ubuntu2204-bundle" >> "$GITHUB_OUTPUT"
+          echo "bundle_dir=$out/bundle" >> "$GITHUB_OUTPUT"
+          ls -lh "$art"
+          cat "$out/BUNDLE-META.txt"
+
+      - name: Smoke test bundled release binary (embedded frontend)
+        run: |
+          set -euo pipefail
+          runner="${{ steps.bundle.outputs.bundle_dir }}/run-web.sh"
+          [ -x "$runner" ] || { echo "::error::missing bundle runner: $runner"; exit 1; }
           export CC_SWITCH_WEB_HOME="$RUNNER_TEMP/ccsw-home"
           export CC_SWITCH_WEB_HOST=127.0.0.1
           export CC_SWITCH_WEB_PORT=18787
           mkdir -p "$CC_SWITCH_WEB_HOME"
-          # 从没有 dist-web/ 的目录启动，确认前端来自 rust-embed 内嵌产物而不是磁盘目录
+          # 从没有 dist-web/ 的目录启动，确认前端来自 rust-embed 内嵌产物且 bundle loader 可独立工作
           mkdir -p "$RUNNER_TEMP/ccsw-run"
           cd "$RUNNER_TEMP/ccsw-run"
-          "$bin" --web > "$RUNNER_TEMP/ccsw-web.log" 2>&1 &
+          "$runner" --web > "$RUNNER_TEMP/ccsw-web.log" 2>&1 &
           pid=$!
           cleanup() { kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; }
           trap cleanup EXIT
@@ -132,7 +156,7 @@ jobs:
             sleep 1
           done
           if [ "$ok" -ne 1 ]; then
-            echo "::error::release binary did not become healthy"
+            echo "::error::bundled release binary did not become healthy"
             cat "$RUNNER_TEMP/ccsw-web.log" || true
             exit 1
           fi
@@ -141,4 +165,12 @@ jobs:
             || { echo "::error::embedded index.html was not served"; cat "$RUNNER_TEMP/ccsw-web.log" || true; exit 1; }
           cleanup
           trap - EXIT
-          sha256sum "$bin"
+          cat "$RUNNER_TEMP/ccsw-artifact/cc-switch.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.artifact_name }}
+          path: ${{ runner.temp }}/ccsw-artifact/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
