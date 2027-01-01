@@ -459,6 +459,12 @@ impl Database {
             "BOOLEAN NOT NULL DEFAULT 0",
         )?;
 
+        // v7 旧库升级路径：PROVIDER_SELECT 直接引用 icon / icon_color，而这两个列
+        // 只在全新建表时创建，迁移链 0->32 都不会补（2027-01-01 生产 v7 脱敏副本
+        // 实测：所有 provider 读取 500）。这里幂等补列，保持与 CREATE TABLE 一致。
+        Self::add_column_if_missing(conn, "providers", "icon", "TEXT")?;
+        Self::add_column_if_missing(conn, "providers", "icon_color", "TEXT")?;
+
         // 删除旧的 failover_queue 表（如果存在）
         let _ = conn.execute("DROP INDEX IF EXISTS idx_failover_queue_order", []);
         let _ = conn.execute("DROP TABLE IF EXISTS failover_queue", []);
@@ -6030,7 +6036,27 @@ mod tests {
             );
             INSERT INTO proxy_config (app_type, max_retries) VALUES ('claude', 6);
             INSERT INTO proxy_config (app_type, max_retries) VALUES ('opencode', 3);
-            INSERT INTO proxy_config (app_type, max_retries) VALUES ('global', 3);",
+            INSERT INTO proxy_config (app_type, max_retries) VALUES ('global', 3);
+             DROP TABLE providers;
+             CREATE TABLE providers (
+                id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                settings_config TEXT NOT NULL,
+                website_url TEXT,
+                category TEXT,
+                created_at INTEGER,
+                sort_index INTEGER,
+                notes TEXT,
+                meta TEXT NOT NULL DEFAULT '{}',
+                is_current INTEGER NOT NULL DEFAULT 0,
+                backup_current TEXT,
+                PRIMARY KEY (id, app_type)
+            );
+            INSERT INTO providers (id, app_type, name, settings_config, meta, is_current)
+            VALUES ('default', 'claude', 'default', '{}', '{}', 1);
+            INSERT INTO providers (id, app_type, name, settings_config, meta, is_current)
+            VALUES ('legacy-openai', 'codex', 'OpenAI', '{}', '{}', 1);",
         )?;
         Database::set_user_version(&conn, 7)?;
 
@@ -6056,6 +6082,24 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(legacy, 0, "kzj18 增量应用的行必须删除（CHECK 白名单外）");
+        // v7 的 providers 表没有 icon / icon_color / in_failover_queue；升级后必须
+        // 能用 PROVIDER_SELECT 的完整列序读取（缺列会让 provider 读取全部 500）。
+        let providers: i64 = conn
+            .query_row("SELECT count(*) FROM providers", [], |row| row.get(0))?;
+        assert_eq!(providers, 2, "v7 存量供应商行必须保留");
+        let icon: Result<String, _> = conn.query_row(
+            "SELECT icon FROM providers WHERE id = 'default'",
+            [],
+            |row| row.get(0),
+        );
+        assert!(matches!(icon, Ok(None)), "补出的 icon 列必须为 NULL");
+        conn.query_row(
+            "SELECT id, name, settings_config, website_url, category, created_at,
+                    sort_index, notes, icon, icon_color, meta, in_failover_queue
+             FROM providers WHERE id = 'default' AND app_type = 'claude'",
+            [],
+            |row| Ok(row.get::<_, String>(0)?),
+        )?;
         Ok(())
     }
 }
