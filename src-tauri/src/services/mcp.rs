@@ -372,6 +372,8 @@ impl McpService {
     ///
     /// 前置条件：`expected_server` 等于当前共享定义、`expected_enabled` 等于该 CLI 当前开关、
     /// `expected_override` 等于当前补丁（`None` 表示没有）。任一不符返回 `AppError::Conflict`（HTTP 409）。
+    /// 乐观锁比较与 override 写入在同一个事务内完成（`update_mcp_app_overrides_with_server`），
+    /// 服务端状态不再取自事务外的快照；前提是单写入者（web 服务单实例部署）。
     /// OpenCode 使用原生 `disabled` 字段与字段归属清理；Claude/Codex/Gemini 直接重写该 CLI 的条目。
     pub fn set_app_override(
         state: &AppState,
@@ -413,15 +415,9 @@ impl McpService {
                 "Invalid MCP override fields".into(),
             ));
         }
-        let server = state
-            .db
-            .get_mcp_server_rows()?
-            .readable
-            .get(id)
-            .cloned()
-            .ok_or_else(|| AppError::Conflict("MCP definition no longer exists".into()))?;
-
-        state.db.update_mcp_app_overrides(|overrides| {
+        state.db.update_mcp_app_overrides_with_server(id, |server, overrides| {
+            let server = server
+                .ok_or_else(|| AppError::Conflict("MCP definition no longer exists".into()))?;
             let current_override = mcp_app_override(overrides, id, &app).cloned();
             if server.server != expected_server
                 || server.apps.is_enabled_for(&app) != expected_enabled
@@ -446,7 +442,7 @@ impl McpService {
                     overrides.remove(id);
                 }
             }
-            let spec = mcp_spec_for_app(&server, overrides, &app);
+            let spec = mcp_spec_for_app(server, overrides, &app);
             crate::mcp::validation::validate_server_spec(&spec)?;
             if app == AppType::OpenCode {
                 let mut fields = previous_fields;
@@ -462,7 +458,7 @@ impl McpService {
                     expected_enabled,
                 )?;
             } else if expected_enabled {
-                Self::sync_server_to_app_with_spec(&server, &app, &spec)?;
+                Self::sync_server_to_app_with_spec(server, &app, &spec)?;
             }
             Ok(())
         })

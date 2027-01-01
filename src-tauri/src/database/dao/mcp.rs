@@ -255,16 +255,25 @@ impl Database {
             .optional()
             .map_err(|e| AppError::Database(e.to_string()))?;
         if let Some(raw) = raw {
-            if let Ok(mut overrides) = serde_json::from_str::<McpAppOverrides>(&raw) {
-                if overrides.remove(id).is_some() {
-                    let serialized = serde_json::to_string(&overrides).map_err(|e| {
-                        AppError::Database(format!("Failed to serialize MCP overrides: {e}"))
-                    })?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                        params![MCP_APP_OVERRIDES_KEY, serialized],
-                    )
-                    .map_err(|e| AppError::Database(e.to_string()))?;
+            match serde_json::from_str::<McpAppOverrides>(&raw) {
+                Ok(mut overrides) => {
+                    if overrides.remove(id).is_some() {
+                        let serialized = serde_json::to_string(&overrides).map_err(|e| {
+                            AppError::Database(format!("Failed to serialize MCP overrides: {e}"))
+                        })?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                            params![MCP_APP_OVERRIDES_KEY, serialized],
+                        )
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+                    }
+                }
+                Err(error) => {
+                    // settings 里的 override JSON 损坏时跳过清理（不阻塞删除本身），
+                    // 但必须留下日志：复用 id 时旧 override 会静默残留。
+                    log::warn!(
+                        "mcp_app_overrides_v1 JSON is corrupt; skipping override cleanup for id {id}: {error}"
+                    );
                 }
             }
         }
@@ -290,10 +299,16 @@ impl Database {
         }
     }
 
-    /// 在单个事务里读改写 MCP per-client override；闭包返回 `Err` 时整体回滚。
-    pub fn update_mcp_app_overrides<R>(
+    /// 在单个事务里读改写 MCP per-client override，并把指定服务器的当前行读进同一事务。
+    ///
+    /// `update` 收到 `(Option<&McpServer>, &mut McpAppOverrides)`；`None` 表示该 id 不在
+    /// 库里或其 JSON 已损坏。乐观锁比较因此与 override 写入共享同一连接锁与快照，不再
+    /// 依赖事务外的旧读取。前提仍是单写入者（web 服务单实例部署，进程内另有连接互斥锁）；
+    /// 若未来多实例共库，需要升级为真正的数据库级版本列/行锁。
+    pub fn update_mcp_app_overrides_with_server<R>(
         &self,
-        update: impl FnOnce(&mut McpAppOverrides) -> Result<R, AppError>,
+        id: &str,
+        update: impl FnOnce(Option<&McpServer>, &mut McpAppOverrides) -> Result<R, AppError>,
     ) -> Result<R, AppError> {
         let mut conn = lock_conn!(self.conn);
         let tx = conn
@@ -312,7 +327,16 @@ impl Database {
                 .map_err(|e| AppError::Database(format!("Invalid MCP CLI overrides: {e}")))?,
             None => McpAppOverrides::new(),
         };
-        let result = update(&mut overrides)?;
+        let server_row: Option<Result<(String, McpServer), UnreadableEntry>> = tx
+            .query_row(
+                &format!("{MCP_SERVER_SELECT} WHERE id = ?1"),
+                params![id],
+                |row| super::read_row(row, row_to_mcp_server),
+            )
+            .optional()
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let server = server_row.and_then(Result::ok).map(|(_, server)| server);
+        let result = update(server.as_ref(), &mut overrides)?;
         let serialized = serde_json::to_string(&overrides)
             .map_err(|e| AppError::Database(format!("Failed to serialize MCP overrides: {e}")))?;
         tx.execute(
