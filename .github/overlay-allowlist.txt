@@ -26,6 +26,10 @@ src-tauri/src/mcp/sync.rs
 src-tauri/src/opencode_config.rs
 src-tauri/src/services/mcp.rs
 
+# 数据库 schema 升级兼容（v7 -> v32 路径：proxy_config 五行 seed 的缺列守卫，
+# 2027-01-01 生产 v7 脱敏副本实测复现后按用户拍板的最小补丁；base/web 保持 ff-only）
+src-tauri/src/database/schema.rs
+
 # 版本号与依赖（发版提交 / 新增依赖）
 package.json
 src-tauri/tauri.conf.json
