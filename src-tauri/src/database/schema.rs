@@ -6087,12 +6087,14 @@ mod tests {
         let providers: i64 = conn
             .query_row("SELECT count(*) FROM providers", [], |row| row.get(0))?;
         assert_eq!(providers, 2, "v7 存量供应商行必须保留");
-        let icon: Result<String, _> = conn.query_row(
-            "SELECT icon FROM providers WHERE id = 'default'",
-            [],
-            |row| row.get(0),
-        );
-        assert!(matches!(icon, Ok(None)), "补出的 icon 列必须为 NULL");
+        let icon: Option<String> = conn
+            .query_row(
+                "SELECT icon FROM providers WHERE id = 'default'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        assert!(icon.is_none(), "补出的 icon 列必须为 NULL");
         conn.query_row(
             "SELECT id, name, settings_config, website_url, category, created_at,
                     sort_index, notes, icon, icon_color, meta, in_failover_queue
