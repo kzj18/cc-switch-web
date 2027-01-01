@@ -195,56 +195,13 @@ impl Database {
 
         // 初始化五行数据（每应用不同默认值）
         //
-        // 兼容旧数据库：
-        // - 老版本 proxy_config 是单例表（没有 app_type 列），此时不能执行五行 seed insert；
-        // - 旧表会在 apply_schema_migrations() 中迁移为按应用拆分的多行结构后再插入。
-        if Self::has_column(conn, "proxy_config", "app_type")? {
-            conn.execute(
-                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('claude', 6, 90, 180, 600, 8, 3, 90, 0.7, 15)",
-                [],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
-                [],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('gemini', 5, 60, 120, 600, 4, 2, 60, 0.6, 10)",
-                [],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('grokbuild', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
-                [],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
-                streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
-                circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
-                circuit_error_rate_threshold, circuit_min_requests)
-                VALUES ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
-                [],
-            )
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        }
+        // 兼容旧数据库：老版本 proxy_config 是单例表（没有 app_type 列），或者虽已是
+        // 多行结构但缺少后加的列（v7 生产副本实测缺 circuit_success_threshold /
+        // circuit_timeout_seconds）。此时五行 seed 会引用不存在的列，炸掉整个
+        // create_tables savepoint，旧库升级（v7 -> v32）的启动路径直接失败。
+        // 缺列（或表缺失）时 seed_proxy_config_rows 内部直接跳过，
+        // apply_schema_migrations() 完成后会再次调用幂等补种。
+        Self::seed_proxy_config_rows(conn)?;
 
         // 9. Provider Health 表
         conn.execute("CREATE TABLE IF NOT EXISTS provider_health (
@@ -818,6 +775,11 @@ impl Database {
                 }
                 version = Self::get_user_version(conn)?;
             }
+            // 旧库升级路径（如 v7）：create_tables 阶段的五行 seed 因缺列被跳过；
+            // 此时迁移已把 proxy_config 补齐到最新形状（v13->v14 / v29->v30 重建），
+            // 这里幂等补种五行默认配置，保证升级后的行集与新库一致。放在 RELEASE
+            // 之前执行，失败时随整个迁移事务回滚。
+            Self::seed_proxy_config_rows(conn)?;
             Ok(())
         })();
 
@@ -1938,6 +1900,65 @@ impl Database {
     /// 插入默认模型定价数据
     /// 格式: (model_id, display_name, input, output, cache_read, cache_creation)
     /// 注意: model_id 使用短横线格式（如 claude-haiku-4-5），与 API 返回的模型名称标准化后一致
+    /// `proxy_config` 的五行默认配置（每应用不同默认值）。`INSERT OR IGNORE`，幂等：
+    /// create_tables 阶段（新库，列已齐时）与 apply_schema_migrations 尾部（旧库升级路径）
+    /// 共用；已存在的行不会被覆盖。表不存在（只建了部分 schema 的迁移单测）或列未补齐
+    /// （旧库 create_tables 阶段）时直接跳过。
+    fn seed_proxy_config_rows(conn: &Connection) -> Result<(), AppError> {
+        if !Self::table_exists(conn, "proxy_config")?
+            || !Self::has_column(conn, "proxy_config", "app_type")?
+            || !Self::has_column(conn, "proxy_config", "circuit_success_threshold")?
+        {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+            streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+            circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+            circuit_error_rate_threshold, circuit_min_requests)
+            VALUES ('claude', 6, 90, 180, 600, 8, 3, 90, 0.7, 15)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+            streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+            circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+            circuit_error_rate_threshold, circuit_min_requests)
+            VALUES ('codex', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+            streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+            circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+            circuit_error_rate_threshold, circuit_min_requests)
+            VALUES ('gemini', 5, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+            streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+            circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+            circuit_error_rate_threshold, circuit_min_requests)
+            VALUES ('grokbuild', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO proxy_config (app_type, max_retries,
+            streaming_first_byte_timeout, streaming_idle_timeout, non_streaming_timeout,
+            circuit_failure_threshold, circuit_success_threshold, circuit_timeout_seconds,
+            circuit_error_rate_threshold, circuit_min_requests)
+            VALUES ('agy', 3, 60, 120, 600, 4, 2, 60, 0.6, 10)",
+            [],
+        )
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     fn seed_model_pricing(conn: &Connection) -> Result<(), AppError> {
         let pricing_data = [
             // Claude Fable 5.2（2026-11-11 核对官方标准价；缓存写入为 5 分钟 TTL）
@@ -5953,6 +5974,68 @@ mod tests {
         )?;
         assert_eq!(byte_offset, None, "存量行的字节游标必须为 NULL");
         assert_eq!(fingerprint, None, "存量行的尾部指纹必须为 NULL");
+        Ok(())
+    }
+
+    #[test]
+    fn v7_proxy_config_upgrade_survives_create_tables_and_migrations() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        // 先建 modern 全量 schema，再把 proxy_config 换回 2027-01-01 生产 v7 脱敏副本
+        // 的形状：已有 app_type 与其余列，唯独缺 circuit_success_threshold /
+        // circuit_timeout_seconds。修复前 create_tables 的五行 seed 会在这里直接失败。
+        Database::create_tables_on_conn(&conn)?;
+        conn.execute_batch(
+            "DROP TABLE proxy_config;
+             CREATE TABLE proxy_config (
+                app_type TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                auto_failover_enabled INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                default_cost_multiplier TEXT NOT NULL DEFAULT '1',
+                pricing_model_source TEXT NOT NULL DEFAULT 'response',
+                host TEXT NOT NULL DEFAULT '127.0.0.1',
+                port INTEGER NOT NULL DEFAULT 3456,
+                upstream_proxy TEXT,
+                bind_app TEXT NOT NULL DEFAULT 'claude',
+                auto_start INTEGER NOT NULL DEFAULT 0,
+                enable_logging INTEGER NOT NULL DEFAULT 0,
+                live_takeover_active INTEGER NOT NULL DEFAULT 0,
+                streaming_first_byte_timeout INTEGER NOT NULL DEFAULT 90,
+                streaming_idle_timeout INTEGER NOT NULL DEFAULT 120,
+                non_streaming_timeout INTEGER NOT NULL DEFAULT 600,
+                circuit_failure_threshold INTEGER NOT NULL DEFAULT 3,
+                circuit_recovery_threshold INTEGER NOT NULL DEFAULT 2,
+                circuit_recovery_wait_seconds INTEGER NOT NULL DEFAULT 60,
+                circuit_error_rate_threshold REAL NOT NULL DEFAULT 80,
+                rectify_thinking_signature INTEGER NOT NULL DEFAULT 1,
+                rectify_thinking_budget INTEGER NOT NULL DEFAULT 1,
+                optimizer_enabled INTEGER NOT NULL DEFAULT 0,
+                optimizer_thinking INTEGER NOT NULL DEFAULT 1,
+                optimizer_cache_injection INTEGER NOT NULL DEFAULT 1,
+                optimizer_cache_ttl TEXT NOT NULL DEFAULT '1h',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                circuit_min_requests INTEGER NOT NULL DEFAULT 10
+            );
+            INSERT INTO proxy_config (app_type, max_retries) VALUES ('claude', 6);",
+        )?;
+        Database::set_user_version(&conn, 7)?;
+
+        Database::create_tables_on_conn(&conn)?;
+        Database::apply_schema_migrations_on_conn(&conn)?;
+
+        assert_eq!(
+            Database::get_user_version(&conn)?,
+            crate::database::SCHEMA_VERSION
+        );
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM proxy_config", [], |row| row.get(0))?;
+        assert_eq!(count, 5, "迁移后必须补种五行默认配置");
+        let existing: i64 = conn.query_row(
+            "SELECT max_retries FROM proxy_config WHERE app_type = 'claude'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(existing, 6, "存量行必须保留（INSERT OR IGNORE 不覆盖）");
         Ok(())
     }
 }

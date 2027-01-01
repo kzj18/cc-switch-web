@@ -201,6 +201,13 @@ Stage 1 兼容层（`src-tauri/src/web/toolbox_compat/`，2027-01-01 已实现�
 - `SCHEMA_VERSION` 7 → 32 是单向的：`src-tauri/src/database/schema.rs` 的 `while version < SCHEMA_VERSION`
   逐级迁移 0→32；`database/mod.rs` 在 `db_exists && version < SCHEMA_VERSION` 时先调用
   `backup_database_file()`（失败会中止启动，除非显式允许），再建表/迁移。
+- **v7 起点实测补丁（2027-01-01，用户拍板 A 修正版）**：上游 `create_tables_on_conn_unbatched`
+  的 proxy_config 五行 seed 只守卫 `app_type` 列，v7 库缺 `circuit_success_threshold` /
+  `circuit_timeout_seconds` 时启动必炸（迁移事务回滚、user_version 保持 7，迁移前备份已先落盘）。
+  v5/main overlay 已把 seed 抽成 `seed_proxy_config_rows`（守卫补齐两列）并在迁移 RELEASE 前幂等补种；
+  `schema.rs` 已加入白名单（guard/main 先行）。base/web 保持 ff-only，此补丁应回报上游
+  farion/dowdsa。迁移 savepoint 全覆盖：create_tables 在 `SAVEPOINT create_tables`、迁移循环在
+  `SAVEPOINT schema_migration` 内，无 SAVEPOINT 之外的 ALTER。
 - 测试只用脱敏 `~/.cc-switch` 副本 + 独立 `HOME`/`CC_SWITCH_ACCOUNT_HOME`/`CC_SWITCH_WEB_HOME`，禁止碰真实目录。
 - 上线前整目录备份 `~/.cc-switch/`（**迁移前已有**：`cc-switch.db`、`settings.json`、`skills/`、`logs/`、
   `backups/` 等）、旧二进制、`build-state` 与 `server.sha256`。迁移/首次启动后会**新生成**
