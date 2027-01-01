@@ -123,7 +123,7 @@ mv "$stage_dir" "$bundle_dir"
 trap - EXIT
 
 artifact_hash="$(sha256sum "$bundle_dir/cc-switch" | cut -d' ' -f1)"
-bundle_sha256="$(cd "$bundle_dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+bundle_sha256="$(cd "$bundle_dir" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
 lib_count="$(find "$bundle_dir/lib" -type f | wc -l | tr -d ' ')"
 arch="$(uname -m)"
 

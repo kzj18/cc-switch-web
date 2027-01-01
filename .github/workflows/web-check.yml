@@ -3,6 +3,7 @@ name: web-check
 on:
   push:
     branches: [v5/main]
+    tags: ['v5.*']
   pull_request:
     branches: [v5/main]
   workflow_dispatch:
@@ -174,3 +175,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+
+  publish-release-bundle:
+    name: Attach Ubuntu 20.04 bundle to GitHub Release
+    needs: linux-release-build
+    if: startsWith(github.ref, 'refs/tags/v5.')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download built bundle artifact and attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          art_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$art_dir"
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" \
+            -p "cc-switch-web-${TAG}-linux-*-ubuntu2204-bundle" \
+            -D "$art_dir"
+          mapfile -t assets < <(find "$art_dir" -type f | sort)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no bundle assets downloaded for $TAG"; exit 1; }
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes
+          fi
