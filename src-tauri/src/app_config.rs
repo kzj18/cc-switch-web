@@ -138,6 +138,17 @@ app_flags!(
     /// MCP 服务器应用状态（标记应用到哪些客户端）
     McpApps
 );
+impl McpApps {
+    /// 支持 MCP 管理的全部应用 ID（严格与 [`Self::ORDER`] 一致，排除 `openclaw` 与 `claude-desktop`）。
+    pub fn ids() -> Vec<&'static str> {
+        Self::ORDER.iter().map(AppType::as_str).collect()
+    }
+
+    /// 判断应用是否支持 MCP 管理。
+    pub fn supports(app: &AppType) -> bool {
+        Self::ORDER.iter().any(|candidate| candidate == app)
+    }
+}
 app_flags!(
     /// Skill 应用启用状态（标记 Skill 应用到哪些客户端）
     SkillApps

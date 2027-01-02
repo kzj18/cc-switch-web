@@ -197,6 +197,26 @@ impl McpService {
             .unwrap_or_default();
         let live_apps = live_flags(&server.apps);
 
+        let overrides = state.db.get_mcp_app_overrides()?;
+        let copilot_spec = mcp_spec_for_app(&server, &overrides, &AppType::Copilot);
+        let omp_spec = mcp_spec_for_app(&server, &overrides, &AppType::Omp);
+        let omp_prev_spec = previous
+            .as_ref()
+            .map(|s| mcp_spec_for_app(s, &overrides, &AppType::Omp));
+        let workbuddy_spec = mcp_spec_for_app(&server, &overrides, &AppType::WorkBuddy);
+        let codebuddy_spec = mcp_spec_for_app(&server, &overrides, &AppType::Codebuddy);
+        let dsh_spec = mcp_spec_for_app(&server, &overrides, &AppType::Dsh);
+        let kimi_spec = mcp_spec_for_app(&server, &overrides, &AppType::Kimi);
+        let agy_spec = mcp_spec_for_app(&server, &overrides, &AppType::Agy);
+        let pi_spec = mcp_spec_for_app(&server, &overrides, &AppType::Pi);
+        let zcode_spec = mcp_spec_for_app(&server, &overrides, &AppType::ZCode);
+        let qoder_spec = mcp_spec_for_app(&server, &overrides, &AppType::Qoder);
+        let stepcode_spec = mcp_spec_for_app(&server, &overrides, &AppType::StepCode);
+        let stepcode_prev_spec = previous
+            .as_ref()
+            .map(|s| mcp_spec_for_app(s, &overrides, &AppType::StepCode));
+        let mcode_spec = mcp_spec_for_app(&server, &overrides, &AppType::Mcode);
+
         // Keep our disabled OMP tombstone in step with edits while the checkbox is off.
         let managed_omp = Feature::Mcp.enabled_for(&AppType::Omp)
             && (live_apps.omp
@@ -209,7 +229,7 @@ impl McpService {
             if live_apps.copilot || prev_apps.copilot {
                 mcp::copilot::sync_and_commit(
                     &server.id,
-                    live_apps.copilot.then_some(&server.server),
+                    live_apps.copilot.then_some(&copilot_spec),
                     || state.db.save_mcp_server(&server),
                 )
             } else {
@@ -221,11 +241,8 @@ impl McpService {
                 mcp::omp::sync_and_commit(
                     &server.id,
                     mcp::omp::OmpChange::from_previous(
-                        &server.server,
-                        previous
-                            .as_ref()
-                            .map(|s| &s.server)
-                            .unwrap_or(&server.server),
+                        &omp_spec,
+                        omp_prev_spec.as_ref().unwrap_or(&omp_spec),
                         live_apps.omp,
                     ),
                     save_with_copilot,
@@ -239,7 +256,7 @@ impl McpService {
             if live_apps.workbuddy || prev_apps.workbuddy {
                 mcp::workbuddy::sync_and_commit(
                     &server.id,
-                    live_apps.workbuddy.then_some(&server.server),
+                    live_apps.workbuddy.then_some(&workbuddy_spec),
                     save_with_omp,
                 )
             } else {
@@ -250,7 +267,7 @@ impl McpService {
             if live_apps.codebuddy || prev_apps.codebuddy {
                 mcp::codebuddy::sync_and_commit(
                     &server.id,
-                    live_apps.codebuddy.then_some(&server.server),
+                    live_apps.codebuddy.then_some(&codebuddy_spec),
                     save_with_workbuddy,
                 )
             } else {
@@ -261,7 +278,7 @@ impl McpService {
             if live_apps.dsh || prev_apps.dsh {
                 mcp::dsh::sync_and_commit(
                     &server.id,
-                    live_apps.dsh.then_some(&server.server),
+                    live_apps.dsh.then_some(&dsh_spec),
                     save_with_codebuddy,
                 )
             } else {
@@ -272,7 +289,7 @@ impl McpService {
             if live_apps.kimi || prev_apps.kimi {
                 mcp::kimi::sync_and_commit(
                     &server.id,
-                    live_apps.kimi.then_some(&server.server),
+                    live_apps.kimi.then_some(&kimi_spec),
                     save_with_dsh,
                 )
             } else {
@@ -283,7 +300,7 @@ impl McpService {
             if live_apps.agy || prev_apps.agy {
                 mcp::agy::sync_and_commit(
                     &server.id,
-                    mcp::agy::AgyChange::from_enabled(live_apps.agy.then_some(&server.server)),
+                    mcp::agy::AgyChange::from_enabled(live_apps.agy.then_some(&agy_spec)),
                     save_with_kimi,
                 )
             } else {
@@ -295,7 +312,7 @@ impl McpService {
                 mcp::pi::sync_and_commit(
                     &state.db,
                     &server.id,
-                    mcp::pi::PiChange::from_enabled(live_apps.pi.then_some(&server.server)),
+                    mcp::pi::PiChange::from_enabled(live_apps.pi.then_some(&pi_spec)),
                     save_with_agy,
                 )
             } else {
@@ -306,7 +323,7 @@ impl McpService {
             if live_apps.zcode || prev_apps.zcode {
                 mcp::zcode::sync_and_commit(
                     &server.id,
-                    live_apps.zcode.then_some(&server.server),
+                    live_apps.zcode.then_some(&zcode_spec),
                     save_with_pi,
                 )
             } else {
@@ -317,7 +334,7 @@ impl McpService {
             if live_apps.qoder || prev_apps.qoder {
                 mcp::qoder::sync_and_commit(
                     &server.id,
-                    live_apps.qoder.then_some(&server.server),
+                    live_apps.qoder.then_some(&qoder_spec),
                     save_with_zcode,
                 )
             } else {
@@ -328,8 +345,8 @@ impl McpService {
             if live_apps.stepcode || prev_apps.stepcode {
                 mcp::stepcode::sync_and_commit(
                     &server.id,
-                    live_apps.stepcode.then_some(&server.server),
-                    previous.as_ref().map(|saved| &saved.server),
+                    live_apps.stepcode.then_some(&stepcode_spec),
+                    stepcode_prev_spec.as_ref(),
                     save_with_qoder,
                 )
             } else {
@@ -339,7 +356,7 @@ impl McpService {
         if live_apps.mcode || prev_apps.mcode {
             mcp::mcode::sync_and_commit(
                 &server.id,
-                live_apps.mcode.then_some(&server.server),
+                live_apps.mcode.then_some(&mcode_spec),
                 save_with_stepcode,
             )?;
         } else {
@@ -384,10 +401,7 @@ impl McpService {
         expected_override: Option<McpAppPatch>,
         patch: Option<McpAppPatch>,
     ) -> Result<(), AppError> {
-        if !matches!(
-            app,
-            AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode
-        ) {
+        if !McpApps::supports(&app) || !Feature::Mcp.enabled_for(&app) {
             return Err(AppError::McpValidation("Unsupported MCP client".into()));
         }
         if patch.as_ref().is_some_and(|value| {
@@ -464,7 +478,7 @@ impl McpService {
         })
     }
 
-    /// 把单个服务器按指定 spec 写入某个 MCP CLI（仅支持 per-client override 覆盖的四个 CLI）。
+    /// 把单个服务器按指定 spec 写入任意支持 MCP 的应用。
     fn sync_server_to_app_with_spec(
         server: &McpServer,
         app: &AppType,
@@ -482,10 +496,24 @@ impl McpService {
             }
             AppType::Codex => mcp::sync_single_server_to_codex(&server.id, spec)?,
             AppType::Gemini => mcp::sync_single_server_to_gemini(&server.id, spec)?,
-            AppType::OpenCode => {
-                mcp::sync_single_server_to_opencode(&server.id, spec)?;
+            AppType::GrokBuild => mcp::sync_single_server_to_grokbuild(&server.id, spec)?,
+            AppType::OpenCode => mcp::sync_single_server_to_opencode(&server.id, spec)?,
+            AppType::Hermes => mcp::sync_single_server_to_hermes(&server.id, spec)?,
+            AppType::Mcode => mcp::mcode::sync(&server.id, Some(spec))?,
+            AppType::Kimi => mcp::kimi::sync(&server.id, Some(spec))?,
+            AppType::Dsh => mcp::dsh::sync(&server.id, Some(spec))?,
+            AppType::Copilot => mcp::copilot::sync(&server.id, Some(spec))?,
+            AppType::Pi => mcp::pi::sync(&server.id, Some(spec))?,
+            AppType::Agy => mcp::agy::sync(&server.id, Some(spec))?,
+            AppType::Omp => mcp::sync_single_server_to_omp(&server.id, spec)?,
+            AppType::WorkBuddy => mcp::workbuddy::sync(&server.id, Some(spec))?,
+            AppType::Codebuddy => mcp::codebuddy::sync(&server.id, Some(spec))?,
+            AppType::ZCode => mcp::sync_single_server_to_zcode(&server.id, spec)?,
+            AppType::Qoder => mcp::qoder::sync(&server.id, Some(spec))?,
+            AppType::StepCode => mcp::stepcode::sync_if_initialized(&server.id, Some(spec))?,
+            AppType::ClaudeDesktop | AppType::OpenClaw => {
+                return Err(AppError::McpValidation("Unsupported MCP client".into()));
             }
-            _ => return Err(AppError::McpValidation("Unsupported MCP client".into())),
         }
         Ok(())
     }
@@ -653,7 +681,9 @@ impl McpService {
         }
         if commits_with_db(&app) {
             if let Some(server) = state.db.get_mcp_server_rows()?.get(server_id)? {
-                let spec = enabled.then_some(&server.server);
+                let overrides = state.db.get_mcp_app_overrides()?;
+                let overridden = mcp_spec_for_app(&server, &overrides, &app);
+                let spec = enabled.then_some(&overridden);
                 let commit = || {
                     state
                         .db
@@ -686,7 +716,7 @@ impl McpService {
                 } else if app == AppType::Omp {
                     mcp::omp::sync_and_commit(
                         server_id,
-                        mcp::omp::OmpChange::from_enabled(&server.server, enabled),
+                        mcp::omp::OmpChange::from_enabled(&overridden, enabled),
                         commit,
                     )?;
                 } else {
@@ -731,7 +761,7 @@ impl McpService {
         Ok(())
     }
 
-    /// 将 MCP 服务器同步到指定应用（per-client override 只影响 Claude/Codex/Gemini/OpenCode）
+    /// 将 MCP 服务器同步到指定应用（全部 18 个支持 MCP 的应用均叠加 per-client override）
     fn sync_server_to_app(
         server: &McpServer,
         app: &AppType,
@@ -740,9 +770,9 @@ impl McpService {
         if !Feature::Mcp.enabled_for(app) {
             return Ok(());
         }
+        let spec = mcp_spec_for_app(server, overrides, app);
         match app {
             AppType::Claude => {
-                let spec = mcp_spec_for_app(server, overrides, app);
                 mcp::sync_single_server_to_claude(&server.id, &spec)?;
                 // 各官方账号目录镜像默认 .claude.json 的 mcpServers
                 crate::services::claude_account::sync_all_shared(
@@ -753,26 +783,22 @@ impl McpService {
                 log::debug!("Claude Desktop 3P profiles do not use CC Switch MCP sync, skipping");
             }
             AppType::Codex => {
-                // Codex uses TOML format, must use the correct function
-                let spec = mcp_spec_for_app(server, overrides, app);
                 mcp::sync_single_server_to_codex(&server.id, &spec)?;
             }
             AppType::Gemini => {
-                let spec = mcp_spec_for_app(server, overrides, app);
                 mcp::sync_single_server_to_gemini(&server.id, &spec)?;
             }
             AppType::GrokBuild => {
-                mcp::sync_single_server_to_grokbuild(&server.id, &server.server)?;
+                mcp::sync_single_server_to_grokbuild(&server.id, &spec)?;
             }
             AppType::OpenCode => {
                 if let Some(patch) = mcp_app_override(overrides, &server.id, app) {
-                    let spec = mcp_spec_for_app(server, overrides, app);
                     let fields: Vec<String> = patch.keys().cloned().collect();
                     crate::opencode_config::sync_mcp_server_to_opencode_with_fields(
                         &server.id, &spec, &fields, true,
                     )?;
                 } else {
-                    mcp::sync_single_server_to_opencode(&server.id, &server.server)?;
+                    mcp::sync_single_server_to_opencode(&server.id, &spec)?;
                 }
             }
             AppType::OpenClaw => {
@@ -781,22 +807,20 @@ impl McpService {
                 log::debug!("OpenClaw MCP support is still in development, skipping sync");
             }
             AppType::Hermes => {
-                mcp::sync_single_server_to_hermes(&server.id, &server.server)?;
+                mcp::sync_single_server_to_hermes(&server.id, &spec)?;
             }
-            AppType::Mcode => mcp::mcode::sync(&server.id, Some(&server.server))?,
-            AppType::Kimi => mcp::kimi::sync(&server.id, Some(&server.server))?,
-            AppType::Dsh => mcp::dsh::sync(&server.id, Some(&server.server))?,
-            AppType::Copilot => mcp::copilot::sync(&server.id, Some(&server.server))?,
-            AppType::Pi => mcp::pi::sync(&server.id, Some(&server.server))?,
-            AppType::Agy => mcp::agy::sync(&server.id, Some(&server.server))?,
-            AppType::Omp => mcp::sync_single_server_to_omp(&server.id, &server.server)?,
-            AppType::WorkBuddy => mcp::workbuddy::sync(&server.id, Some(&server.server))?,
-            AppType::Codebuddy => mcp::codebuddy::sync(&server.id, Some(&server.server))?,
-            AppType::ZCode => mcp::sync_single_server_to_zcode(&server.id, &server.server)?,
-            AppType::Qoder => mcp::qoder::sync(&server.id, Some(&server.server))?,
-            AppType::StepCode => {
-                mcp::stepcode::sync_if_initialized(&server.id, Some(&server.server))?
-            }
+            AppType::Mcode => mcp::mcode::sync(&server.id, Some(&spec))?,
+            AppType::Kimi => mcp::kimi::sync(&server.id, Some(&spec))?,
+            AppType::Dsh => mcp::dsh::sync(&server.id, Some(&spec))?,
+            AppType::Copilot => mcp::copilot::sync(&server.id, Some(&spec))?,
+            AppType::Pi => mcp::pi::sync(&server.id, Some(&spec))?,
+            AppType::Agy => mcp::agy::sync(&server.id, Some(&spec))?,
+            AppType::Omp => mcp::sync_single_server_to_omp(&server.id, &spec)?,
+            AppType::WorkBuddy => mcp::workbuddy::sync(&server.id, Some(&spec))?,
+            AppType::Codebuddy => mcp::codebuddy::sync(&server.id, Some(&spec))?,
+            AppType::ZCode => mcp::sync_single_server_to_zcode(&server.id, &spec)?,
+            AppType::Qoder => mcp::qoder::sync(&server.id, Some(&spec))?,
+            AppType::StepCode => mcp::stepcode::sync_if_initialized(&server.id, Some(&spec))?,
         }
         Ok(())
     }

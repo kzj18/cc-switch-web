@@ -12,7 +12,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::app_config::McpAppPatch;
+use crate::app_config::{McpAppPatch, McpApps};
 use crate::error::AppError;
 use crate::services::{McpService, ProviderService};
 use crate::web::server::HttpState;
@@ -54,46 +54,107 @@ fn parse_app(raw: &str) -> Result<AppType, Response> {
     })
 }
 
-/// MCP per-client override 与开关接口只接受矩阵管理的四个 CLI（omo/omo-slim 归一到 opencode）。
+/// MCP per-client override 与开关接口放行全部支持 MCP 的应用（与 `McpApps::ORDER` 一致，
+/// `omo`/`omo-slim` 归一到 `opencode`；排除 `openclaw` 与 `claude-desktop`）。
 fn parse_mcp_app(raw: &str) -> Result<AppType, Response> {
     let app = parse_app(raw)?;
-    match app {
-        AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode => Ok(app),
-        _ => Err(error_response(
+    if McpApps::supports(&app) {
+        Ok(app)
+    } else {
+        Err(error_response(
             StatusCode::BAD_REQUEST,
             "bad_request",
             format!("Unsupported MCP client: {raw}"),
-        )),
+        ))
     }
 }
 
 pub(super) async fn capabilities() -> Json<Value> {
-    fn full_switch_app() -> Value {
+    let mcp_apps = McpApps::ids();
+    let mut apps = mcp_apps.clone();
+    apps.extend(["claude-desktop", "openclaw", "omo", "omo-slim"]);
+    let mut app_features = serde_json::Map::new();
+    for app_id in &mcp_apps {
+        if let Ok(app) = app_id.parse::<AppType>() {
+            let spec = app.spec();
+            let mut entry = json!({
+                "providers": true,
+                "prompts": matches!(app, AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode),
+                "mcp": true,
+                "skills": true,
+                "usage": matches!(app, AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode),
+                "sessions": matches!(app, AppType::Claude | AppType::Codex | AppType::Gemini | AppType::OpenCode | AppType::Agy),
+                "localRouting": spec.local_proxy,
+                "additiveProviderMode": spec.additive,
+                "hostManaged": true
+            });
+            if app == AppType::OpenCode {
+                entry["configVersions"] = json!([1, 2]);
+            }
+            app_features.insert((*app_id).to_string(), entry);
+        }
+    }
+    app_features.insert(
+        "claude-desktop".to_string(),
         json!({
             "providers": true,
-            "prompts": true,
-            "mcp": true,
-            "skills": true,
-            "usage": true,
-            "sessions": true,
+            "prompts": false,
+            "mcp": false,
+            "skills": false,
+            "usage": false,
+            "sessions": false,
             "localRouting": true,
             "additiveProviderMode": false,
             "hostManaged": true
-        })
-    }
+        }),
+    );
+    app_features.insert(
+        "openclaw".to_string(),
+        json!({
+            "providers": true,
+            "prompts": false,
+            "mcp": false,
+            "skills": false,
+            "usage": false,
+            "sessions": true,
+            "localRouting": false,
+            "additiveProviderMode": true,
+            "hostManaged": true
+        }),
+    );
+    app_features.insert(
+        "omo".to_string(),
+        json!({
+            "providers": true,
+            "prompts": false,
+            "mcp": true,
+            "skills": true,
+            "usage": false,
+            "sessions": false,
+            "localRouting": false,
+            "additiveProviderMode": false,
+            "hostManaged": true
+        }),
+    );
+    app_features.insert(
+        "omo-slim".to_string(),
+        json!({
+            "providers": true,
+            "prompts": false,
+            "mcp": true,
+            "skills": true,
+            "usage": false,
+            "sessions": false,
+            "localRouting": false,
+            "additiveProviderMode": false,
+            "hostManaged": true
+        }),
+    );
     Json(json!({
         "runtime": "web",
         "host": "server",
-        "apps": [
-            "claude",
-            "claude-desktop",
-            "codex",
-            "gemini",
-            "opencode",
-            "openclaw",
-            "omo",
-            "omo-slim"
-        ],
+        "apps": apps,
+        "mcpApps": mcp_apps,
         "features": {
             "directoryPicker": false,
             "openExternal": true,
@@ -111,67 +172,7 @@ pub(super) async fn capabilities() -> Json<Value> {
             "portableMode": false,
             "claudePluginIntegration": false
         },
-        "appFeatures": {
-            "claude": full_switch_app(),
-            "claude-desktop": {
-                "providers": true,
-                "prompts": false,
-                "mcp": false,
-                "skills": false,
-                "usage": false,
-                "sessions": false,
-                "localRouting": true,
-                "additiveProviderMode": false,
-                "hostManaged": true
-            },
-            "codex": full_switch_app(),
-            "gemini": full_switch_app(),
-            "opencode": {
-                "configVersions": [1, 2],
-                "providers": true,
-                "prompts": true,
-                "mcp": true,
-                "skills": true,
-                "usage": true,
-                "sessions": true,
-                "localRouting": true,
-                "additiveProviderMode": true,
-                "hostManaged": true
-            },
-            "openclaw": {
-                "providers": true,
-                "prompts": false,
-                "mcp": false,
-                "skills": false,
-                "usage": false,
-                "sessions": true,
-                "localRouting": false,
-                "additiveProviderMode": true,
-                "hostManaged": true
-            },
-            "omo": {
-                "providers": true,
-                "prompts": false,
-                "mcp": true,
-                "skills": true,
-                "usage": false,
-                "sessions": false,
-                "localRouting": false,
-                "additiveProviderMode": false,
-                "hostManaged": true
-            },
-            "omo-slim": {
-                "providers": true,
-                "prompts": false,
-                "mcp": true,
-                "skills": true,
-                "usage": false,
-                "sessions": false,
-                "localRouting": false,
-                "additiveProviderMode": false,
-                "hostManaged": true
-            }
-        },
+        "appFeatures": app_features,
         "mcpAppOverrideVersion": 1
     }))
 }

@@ -230,6 +230,15 @@ async fn compat_auth_requires_basic_and_loopback_and_keeps_security_headers() {
     );
     assert_eq!(body["appFeatures"]["opencode"]["additiveProviderMode"], true);
     assert_eq!(body["mcpAppOverrideVersion"], 1);
+    let mcp_apps = body["mcpApps"].as_array().expect("mcpApps array");
+    assert_eq!(mcp_apps.len(), 18, "mcpApps: {mcp_apps:?}");
+    for required in ["claude", "codex", "gemini", "opencode", "agy", "dsh", "workbuddy", "codebuddy"] {
+        assert!(
+            mcp_apps.iter().any(|item| item == required),
+            "missing {required} in mcpApps: {mcp_apps:?}"
+        );
+    }
+    assert!(!mcp_apps.iter().any(|item| item == "openclaw" || item == "claude-desktop"));
     assert_eq!(
         headers
             .get("x-content-type-options")
@@ -606,6 +615,68 @@ async fn compat_mcp_shapes_toggle_and_override_optimistic_lock() {
     assert_eq!(body, json!(true));
     let (_, _, listed) = env.get("/api/mcp/servers").await;
     assert_eq!(listed["echo"]["apps"]["opencode"], false);
+
+    // 扩展应用（dsh / agy / workbuddy / codebuddy）：支持 toggle 与 app-override 乐观锁
+    for app in ["dsh", "agy", "workbuddy", "codebuddy"] {
+        let (status, body) = env
+            .write(
+                Method::POST,
+                &format!("/api/mcp/servers/echo/apps/{app}"),
+                json!({ "enabled": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "toggle {app}: {body}");
+        assert_eq!(body, json!(true));
+        let (_, _, listed) = env.get("/api/mcp/servers").await;
+        assert_eq!(listed["echo"]["apps"][app], true);
+
+        let (status, body) = env
+            .write(
+                Method::PUT,
+                &format!("/api/v1/mcp/servers/echo/app-overrides/{app}"),
+                json!({
+                    "expected_server": server_spec,
+                    "expected_enabled": true,
+                    "expected_override": null,
+                    "patch": { "env": { "APP_TAG": app } }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "override {app}: {body}");
+        let (status, _) = env
+            .write(
+                Method::PUT,
+                &format!("/api/v1/mcp/servers/echo/app-overrides/{app}"),
+                json!({
+                    "expected_server": server_spec,
+                    "expected_enabled": true,
+                    "expected_override": null,
+                    "patch": { "env": { "APP_TAG": "stale" } }
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "stale override {app}");
+        let (status, body) = env
+            .write(
+                Method::POST,
+                &format!("/api/mcp/servers/echo/apps/{app}"),
+                json!({ "enabled": false }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "disable {app}: {body}");
+    }
+
+    // openclaw 与 claude-desktop 明确不支持 MCP → 400
+    for rejected in ["openclaw", "claude-desktop"] {
+        let (status, _) = env
+            .write(
+                Method::POST,
+                &format!("/api/mcp/servers/echo/apps/{rejected}"),
+                json!({ "enabled": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "reject {rejected}");
+    }
 }
 
 #[tokio::test]
